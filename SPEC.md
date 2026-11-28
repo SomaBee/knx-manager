@@ -153,6 +153,8 @@ The inventory shows individual and group addresses observed passively. Targeted 
 
 For reconstruction, the service decodes readable parameters using the matching product and application program versions. Each field shows whether the value is confirmed, ambiguous, unreadable or manually documented. Raw readback data can be retained as evidence even when it cannot yet be interpreted. Project names, room assignments, plan positions and Home Assistant bindings are maintained in the native project. A snapshot represents the state observable at the time of the read. Earlier overwritten values may still be available in the native project or installation history. [KNX Device Compare](https://support.knx.org/hc/en-us/articles/360022136799-Device-Compare) · [Reconstruction from device memory](https://it-gmbh.de/knx-tools/ets-apps/rekonstruktion/)
 
+The current System 7 reader verifies the table reference and embedded individual address before returning address and association evidence for the supported layout. The add-only planner uses this evidence to preserve existing associations and reject occupied objects or group addresses. For commissioning, verify each live communication object's role and flags, compile the matching group object descriptors, and demonstrate recovery from interruption for the exact application profile.
+
 ## Collaboration and version control
 
 Two people can work on the same project concurrently. Changes are based on a specific project revision. If the revision has advanced, the service offers a three-way comparison of the common revision and both edits. Independent changes can be merged after validation. Edits to the same value or dependent function are shown as conflicts. The browser and CLI handle stale revisions in the same way.

@@ -17,6 +17,7 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Manufacturer catalog inspection | Read manufacturer, catalog, product, hardware, and application metadata from a `.knxprod` package. |
 | Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
 | Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. An optional property inspection reports individual outcomes for a bounded set of standard device properties. Descriptor readback and property queries were verified on a real TP1 device. |
+| System 7 table readback and planning | Capture the current group address and association tables from the supported `0x0705` layout. Project new links over the observed baseline for the supported MDT application. Verified table reads against real TP1 hardware. |
 | Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
 The browser planner and migration tools work on project files. KNX management runs through separate CLI commands. The specification tracks application and parameter downloads, broader device readback, and the remaining acceptance criteria.
@@ -135,6 +136,19 @@ cargo run --locked -- program-address \
 ```
 
 `device-info` sends a targeted read request and reports the device descriptor, medium, and mask version as JSON. On supported plain TP1 devices, `--properties` also queries the manufacturer ID, serial number, firmware revision, interface objects, and application program details. The JSON report shows the outcome of each query.
+
+### Read tables and plan new links
+
+```sh
+cargo run --locked -- read-system7-tables 1.1.20 \
+  --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 > tables.json
+
+cargo run --locked -- plan-system7-links 1.1.20 --readback tables.json \
+  --baseline-project project.yaml --application M-0083_A-0224-20-FC8F \
+  --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
+```
+
+The readback requires the matching table layout and verifies the device address stored in its group address table. The offline planner uses the current device associations and the addresses in the supplied projects. It adds links only to unassigned objects and preserves the order of other associations. Verify the installed application ID and the intended object roles independently. Application and object-table programming are separate acceptance criteria.
 
 The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 

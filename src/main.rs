@@ -8,11 +8,15 @@ mod monitor;
 mod project;
 mod project_merge;
 mod store;
+mod system7_readback;
+mod system7_tables;
 mod telegram;
 mod tunnel;
 mod web;
 
 use std::{
+    collections::BTreeSet,
+    fs,
     future::pending,
     io::{self, BufRead, Read, Write},
     net::SocketAddr,
@@ -24,7 +28,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use monitor::{Connection, Decoder, Event, parse_individual_address};
-use project::Project;
+use project::{Project, parse_group_address};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Parser)]
@@ -100,6 +104,27 @@ enum Command {
         properties: bool,
         #[command(flatten)]
         connection: ConnectionArgs,
+    },
+    /// Read address and association tables from the supported KNX System 7 layout.
+    ReadSystem7Tables {
+        #[arg(value_name = "DEVICE_ADDRESS")]
+        address: String,
+        #[command(flatten)]
+        connection: ConnectionArgs,
+    },
+    /// Plan new links from a System 7 table snapshot and existing project addresses.
+    PlanSystem7Links {
+        #[arg(value_name = "DEVICE_ADDRESS")]
+        address: String,
+        #[arg(long, value_name = "JSON")]
+        readback: PathBuf,
+        #[arg(long, required = true, value_name = "PROJECT")]
+        baseline_project: Vec<PathBuf>,
+        /// Exact application ID verified for the target device.
+        #[arg(long)]
+        application: String,
+        #[arg(long, required = true, value_name = "OBJECT=ADDRESS", value_parser = parse_system7_link)]
+        link: Vec<system7_tables::NewLink>,
     },
     /// Plan or program the individual address of a device identified by serial number.
     ProgramAddress {
@@ -278,6 +303,52 @@ async fn main() -> Result<()> {
             };
             println!("{output}");
         }
+        Command::ReadSystem7Tables {
+            address,
+            connection,
+        } => {
+            let Some(connection) = connection.connection()? else {
+                bail!("Table readback requires --gateway and --tunnel-address.");
+            };
+            let target = parse_individual_address(&address)?;
+            let tables = system7_readback::read_tables(
+                connection.gateway,
+                connection.individual_address,
+                target,
+            )
+            .await
+            .with_context(|| format!("Read configuration tables from {address}"))?;
+            tables.decoded()?;
+            println!("{}", serde_json::to_string_pretty(&tables)?);
+        }
+        Command::PlanSystem7Links {
+            address,
+            readback,
+            baseline_project,
+            application,
+            link,
+        } => {
+            anyhow::ensure!(
+                application == system7_tables::APPLICATION_ID,
+                "No System 7 link planning profile is available for application {application:?}"
+            );
+            let target = parse_individual_address(&address)?;
+            let snapshot: system7_readback::TableReadback =
+                serde_json::from_reader(io::BufReader::new(
+                    fs::File::open(&readback)
+                        .with_context(|| format!("Open table snapshot {}", readback.display()))?,
+                ))
+                .with_context(|| format!("Parse table snapshot {}", readback.display()))?;
+            let mut unavailable = BTreeSet::new();
+            for path in baseline_project {
+                for group in Project::load(&path)?.group_addresses {
+                    unavailable.insert(parse_group_address(&group.address)?);
+                }
+            }
+            let plan =
+                system7_tables::plan_new_links(&snapshot.decoded()?, target, &link, &unavailable)?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
         Command::ProgramAddress {
             serial,
             current,
@@ -333,6 +404,18 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_system7_link(value: &str) -> Result<system7_tables::NewLink> {
+    let (object, address) = value
+        .split_once('=')
+        .context("Expected an object number and group address as OBJECT=ADDRESS")?;
+    Ok(system7_tables::NewLink {
+        asap: object
+            .parse()
+            .context("Object number must be between 0 and 255")?,
+        group_address: parse_group_address(address)?,
+    })
 }
 
 async fn terminal_monitor(

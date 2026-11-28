@@ -271,6 +271,59 @@ fn browser_import_converts_the_upload_without_replacing_the_open_project() {
 }
 
 #[test]
+fn system7_plan_preserves_observed_links_and_refuses_a_reserved_address() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("baseline.yaml"),
+        "schema_version: 1\nname: Test installation\ngroup_addresses:\n  - id: reserved\n    name: Reserved\n    address: '4/1/9'\n",
+    ).unwrap();
+    let snapshot = serde_json::json!({
+        "individual_address": "2.3.4", "tunnel_address": "2.3.1", "mask_version": "0x0705",
+        "raw_descriptor_response_cemi_hex": "",
+        "group_address_table": {"start_address": "0x4000", "declared_entries": 2, "raw_hex": "0223042107"},
+        "association_table": {"start_address": "0x4201", "declared_entries": 1, "raw_hex": "010100"},
+    });
+    fs::write(
+        dir.path().join("tables.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .unwrap();
+    let mut args = vec![
+        "plan-system7-links",
+        "2.3.4",
+        "--readback",
+        "tables.json",
+        "--baseline-project",
+        "baseline.yaml",
+        "--application",
+        "M-0083_A-0224-20-FC8F",
+        "--link",
+        "60=4/1/9",
+    ];
+    let rejected = run(dir.path(), &args);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("already used or reserved")
+    );
+
+    args.pop();
+    args.extend(["60=4/1/6", "--link", "61=4/1/6"]);
+    let output = check_success(run(dir.path(), &args));
+    let plan: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(plan["new_links"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        plan["projected_tables"]["associations"],
+        serde_json::json!([
+            {"tsap": 2, "asap": 0, "group_address": 0x2107},
+            {"tsap": 1, "asap": 60, "group_address": 0x2106},
+            {"tsap": 1, "asap": 61, "group_address": 0x2106},
+        ])
+    );
+}
+
+#[test]
 fn merges_independent_project_edits_and_rejects_conflicting_edits() {
     let dir = tempfile::tempdir().unwrap();
     let project = "schema_version: 1\nname: House\ngroup_addresses:\n  - id: hall\n    name: Hall\n    address: '1/2/3'\n    dpt: '1.001'\n";
