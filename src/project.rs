@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_ALLOCATION_START: u16 = (15 << 11) + 1;
@@ -360,31 +361,31 @@ impl Project {
 
     pub fn write_new(&self, path: &Path) -> Result<(), ProjectError> {
         self.validate()?;
+        let io_error = |source| ProjectError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        if path.file_name().is_none() {
+            return Err(io_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing project filename",
+            )));
+        }
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let config = serde_yaml_ng::to_string(self).map_err(|source| ProjectError::Yaml {
             path: path.to_owned(),
             source,
         })?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|source| ProjectError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-
-        if let Err(source) = file
-            .write_all(config.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(ProjectError::Io {
-                path: path.to_owned(),
-                source,
-            });
-        }
-
+        let mut temporary = NamedTempFile::new_in(directory).map_err(io_error)?;
+        temporary.write_all(config.as_bytes()).map_err(io_error)?;
+        temporary.flush().map_err(io_error)?;
+        temporary.as_file().sync_all().map_err(io_error)?;
+        temporary
+            .persist_noclobber(path)
+            .map_err(|failure| io_error(failure.error))?;
         Ok(())
     }
 
@@ -907,6 +908,77 @@ fn unique_id(name: &str, fallback: &str, is_taken: impl Fn(&str) -> bool) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_project_creation_keeps_one_complete_private_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project.yaml");
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            ["First project", "Second project"]
+                .map(|name| {
+                    let path = &path;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let project = Project::new(name).unwrap();
+                        barrier.wait();
+                        (name, project.write_new(path))
+                    })
+                })
+                .map(|handle| handle.join().unwrap())
+        });
+        let mut saved = Vec::new();
+        for (name, result) in results {
+            match result {
+                Ok(()) => saved.push(name),
+                Err(ProjectError::Io {
+                    path: target,
+                    source,
+                }) => {
+                    assert_eq!(target, path);
+                    assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+                }
+                Err(other) => panic!("Unexpected project creation error: {other}"),
+            }
+        }
+        assert_eq!(saved.len(), 1);
+        assert_eq!(Project::load(&path).unwrap().name, saved[0]);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn creation_requires_a_filename_and_reports_the_destination_on_failure() {
+        let project = Project::new("Example").unwrap();
+        assert!(matches!(
+            project.write_new(Path::new(".")),
+            Err(ProjectError::Io { path, source })
+                if path == Path::new(".") && source.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let directory = tempfile::tempdir().unwrap();
+        let occupied = directory.path().join("existing-directory");
+        fs::create_dir(&occupied).unwrap();
+        assert!(matches!(
+            project.write_new(&occupied),
+            Err(ProjectError::Io { path, .. }) if path == occupied
+        ));
+        assert!(occupied.is_dir());
+
+        let missing_parent = directory.path().join("missing").join("project.yaml");
+        assert!(matches!(
+            project.write_new(&missing_parent),
+            Err(ProjectError::Io { path, source })
+                if path == missing_parent && source.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn handles_supported_schema_and_unknown_dpt() {
