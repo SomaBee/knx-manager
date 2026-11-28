@@ -1,4 +1,4 @@
-//! Read-only preflight for the classic TP1 System 7 table layout.
+//! Connected management transport and table readback for TP1 mask 0x0705.
 
 use std::{io, net::SocketAddr, time::Duration};
 
@@ -14,17 +14,21 @@ use crate::{
     tunnel::{ManagementTunnel, format_address},
 };
 
-const ASSOCIATION_TABLE_LEAD: [u8; 3] = [2, 7, 0x10]; // Object 2, PID_TABLE_REFERENCE.
 const CONNECT: u8 = 0x80;
 const DISCONNECT: u8 = 0x81;
 const ACK: u8 = 0xc2;
 const NACK: u8 = 0xc3;
 const NUMBERED_DATA: u8 = 0x40;
 const MEMORY_READ: [u8; 2] = [0x02, 0x00];
+const MEMORY_WRITE: [u8; 2] = [0x02, 0x80];
 const PROPERTY_READ: [u8; 2] = [0x03, 0xd5];
+const PROPERTY_WRITE: [u8; 2] = [0x03, 0xd7];
+const BASIC_RESTART: [u8; 2] = [0x03, 0x80];
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const READ_BUDGET: Duration = Duration::from_secs(25);
-// Keep the response within a standard TP1 frame (four TPDU overhead bytes).
+const MAX_MEMORY_SPAN: usize = 4096;
+const MAX_PROPERTY_VALUE: usize = 10;
+// Keep management requests and responses within a standard TP1 frame.
 const CHUNK_SIZE: usize = 11;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -98,48 +102,10 @@ pub async fn read_tables(
     tunnel_address: u16,
     target: u16,
 ) -> io::Result<TableReadback> {
-    if !gateway.is_ipv4() || gateway.port() == 0 || target == 0 || target == tunnel_address {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "System 7 readback requires an IPv4 gateway, a dedicated tunnel and a distinct target",
-        ));
-    }
-    let mut tunnel = ManagementTunnel::connect(gateway, tunnel_address).await?;
-    let source = tunnel.individual_address();
-    let snapshot = read_over(&mut tunnel, source, target).await;
-    let close = tunnel.close().await;
-    close_with_result(snapshot, close)
-}
-
-async fn read_over(
-    tunnel: &mut ManagementTunnel,
-    source: u16,
-    target: u16,
-) -> io::Result<TableReadback> {
-    let (descriptor, response) = tunnel.read_descriptor(target).await?;
-    let mask = u16::from_be_bytes(descriptor);
-    if mask != MASK {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "Classic System 7 table readback requires mask 0x0705. The target reports 0x{mask:04x}"
-            ),
-        ));
-    }
-
-    let mut session = Transport {
-        tunnel,
-        source,
-        target,
-        send_sequence: 0,
-        receive_sequence: 0,
-        received_data: false,
-        peer_disconnected: false,
-    };
-    session.send_control(CONNECT).await?;
+    let mut session = System7Session::connect(gateway, tunnel_address, target).await?;
     let snapshot = time::timeout(READ_BUDGET, async {
-        session.wait_for_connect().await?;
-        let reference = session.request(Query::AssociationReference).await?;
+        // Interface object 2, PID_TABLE_REFERENCE, first element.
+        let reference = session.read_property(2, 7, 1, 1, 2).await?;
         if reference != ASSOCIATION_TABLE.to_be_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -153,21 +119,16 @@ async fn read_over(
         let association_table = session.table(ASSOCIATION_TABLE).await?;
         Ok(TableReadback {
             individual_address: format_address(target),
-            tunnel_address: format_address(source),
-            mask_version: format!("0x{mask:04x}"),
-            raw_descriptor_response_cemi_hex: hex(&response),
+            tunnel_address: format_address(session.source),
+            mask_version: format!("0x{MASK:04x}"),
+            raw_descriptor_response_cemi_hex: hex(&session.descriptor_response),
             group_address_table,
             association_table,
         })
     })
     .await
     .unwrap_or_else(|_| Err(timed_out("System 7 table readback timed out")));
-    let cleanup = if session.peer_disconnected {
-        Ok(())
-    } else {
-        session.send_control(DISCONNECT).await
-    };
-    close_with_result(snapshot, cleanup)
+    close_with_result(snapshot, session.close().await)
 }
 
 fn close_with_result<T>(result: io::Result<T>, cleanup: io::Result<()>) -> io::Result<T> {
@@ -176,17 +137,234 @@ fn close_with_result<T>(result: io::Result<T>, cleanup: io::Result<()>) -> io::R
     Ok(value)
 }
 
-struct Transport<'a> {
-    tunnel: &'a mut ManagementTunnel,
+pub(crate) struct System7Session {
+    tunnel: ManagementTunnel,
     source: u16,
     target: u16,
+    descriptor_response: Vec<u8>,
     send_sequence: u8,
     receive_sequence: u8,
     received_data: bool,
     peer_disconnected: bool,
+    ready: bool,
+    authorized: bool,
+    optional_memory_echo: Option<(u16, Vec<u8>)>,
 }
 
-impl Transport<'_> {
+impl System7Session {
+    pub(crate) async fn connect(
+        gateway: SocketAddr,
+        tunnel_address: u16,
+        target: u16,
+    ) -> io::Result<Self> {
+        if !gateway.is_ipv4() || gateway.port() == 0 || target == 0 || target == tunnel_address {
+            return Err(bad_input(
+                "System 7 management requires an IPv4 gateway, a dedicated tunnel and a distinct target",
+            ));
+        }
+        let mut tunnel = ManagementTunnel::connect(gateway, tunnel_address).await?;
+        let descriptor = tunnel.read_descriptor(target).await.and_then(|(bytes, raw)| {
+            let mask = u16::from_be_bytes(bytes);
+            if mask != MASK {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("Classic System 7 management requires mask 0x0705. The target reports 0x{mask:04x}"),
+                ));
+            }
+            Ok(raw)
+        });
+        let descriptor_response = match descriptor {
+            Ok(raw) => raw,
+            Err(error) => {
+                let _ = tunnel.close().await;
+                return Err(error);
+            }
+        };
+        let mut session = Self {
+            source: tunnel.individual_address(),
+            tunnel,
+            target,
+            descriptor_response,
+            send_sequence: 0,
+            receive_sequence: 0,
+            received_data: false,
+            peer_disconnected: false,
+            ready: false,
+            authorized: false,
+            optional_memory_echo: None,
+        };
+        let result = async {
+            session.send_control(CONNECT).await?;
+            session.wait_for_connect().await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = session.close().await;
+            return Err(error);
+        }
+        session.ready = true;
+        Ok(session)
+    }
+
+    pub(crate) async fn close(mut self) -> io::Result<()> {
+        let device_close = if self.peer_disconnected {
+            Ok(())
+        } else {
+            self.send_control(DISCONNECT).await
+        };
+        close_with_result(device_close, self.tunnel.close().await)
+    }
+
+    /// Requests the defined free-access level of an unkeyed System 7 device.
+    pub(crate) async fn authorize_free_access(&mut self) -> io::Result<()> {
+        self.authorized = false;
+        let result = self.request(Query::Authorize).await?;
+        if result != [0] {
+            return Err(denied(
+                "The System 7 device did not grant free-access level 0",
+            ));
+        }
+        self.authorized = true;
+        Ok(())
+    }
+
+    pub(crate) async fn read_memory(&mut self, address: u16, length: usize) -> io::Result<Vec<u8>> {
+        check_memory_span(address, length)?;
+        let mut result = Vec::with_capacity(length);
+        while result.len() < length {
+            let start = address + result.len() as u16;
+            let count = (length - result.len()).min(CHUNK_SIZE) as u8;
+            result.extend(self.request(Query::Memory(start, count)).await?);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn read_property(
+        &mut self,
+        object: u8,
+        pid: u8,
+        start: u16,
+        elements: u8,
+        value_len: usize,
+    ) -> io::Result<Vec<u8>> {
+        let property = Property::new(
+            object,
+            pid,
+            start,
+            elements,
+            PropertyLength::Exact(value_len),
+        )?;
+        self.request(Query::Property(property, None)).await
+    }
+
+    pub(crate) async fn read_property_bounded(
+        &mut self,
+        object: u8,
+        pid: u8,
+        start: u16,
+        elements: u8,
+        max_len: usize,
+    ) -> io::Result<Vec<u8>> {
+        let property = Property::new(
+            object,
+            pid,
+            start,
+            elements,
+            PropertyLength::Bounded(max_len),
+        )?;
+        self.request(Query::Property(property, None)).await
+    }
+
+    /// Sends a memory write once per chunk and verifies it with independent reads.
+    pub(crate) async fn write_memory(&mut self, address: u16, bytes: &[u8]) -> io::Result<()> {
+        self.require_authorized()?;
+        check_memory_span(address, bytes.len())?;
+        for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            let start = address + (index * CHUNK_SIZE) as u16;
+            self.optional_memory_echo = Some((start, chunk.to_vec()));
+            self.request(Query::WriteMemory(start, chunk)).await?;
+            // A write can generate an optional same-address A_Memory_Response.
+            // Distinct read coordinates prevent that echo passing as readback.
+            let matches = if chunk.len() == 1 {
+                let read_start = if start == u16::MAX { start - 1 } else { start };
+                let read = self.read_memory(read_start, 2).await?;
+                read[usize::from(start - read_start)] == chunk[0]
+            } else {
+                let split = chunk.len() / 2;
+                let (left, right) = chunk.split_at(split);
+                let left_back = self.read_memory(start, left.len()).await?;
+                let right_back = self.read_memory(start + split as u16, right.len()).await?;
+                left_back == left && right_back == right
+            };
+            self.optional_memory_echo = None;
+            if !matches {
+                self.ready = false;
+                return Err(invalid(&format!(
+                    "System 7 memory write readback differs at 0x{start:04x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_property(
+        &mut self,
+        object: u8,
+        pid: u8,
+        start: u16,
+        elements: u8,
+        value: &[u8],
+        response_len: usize,
+    ) -> io::Result<Vec<u8>> {
+        self.require_authorized()?;
+        if value.is_empty() || value.len() > MAX_PROPERTY_VALUE {
+            return Err(bad_input("Invalid System 7 property write length"));
+        }
+        let property = Property::new(
+            object,
+            pid,
+            start,
+            elements,
+            PropertyLength::Exact(response_len),
+        )?;
+        let result = self.request(Query::Property(property, Some(value))).await?;
+        if result.len() != response_len {
+            // A stack can echo a load-control record rather than return its
+            // state. Only an exact echo permits an independent property read.
+            return self.request(Query::Property(property, None)).await;
+        }
+        Ok(result)
+    }
+
+    /// Sends a basic restart once. Only a fresh session can verify the reboot.
+    pub(crate) async fn restart(&mut self) -> io::Result<()> {
+        self.require_authorized()?;
+        self.ready = false;
+        // Basic A_Restart can reboot before the device sends a T_ACK.
+        let mut restart = BASIC_RESTART;
+        self.send_numbered(&mut restart).await
+    }
+
+    fn require_authorized(&self) -> io::Result<()> {
+        self.check_ready()?;
+        if !self.authorized {
+            return Err(denied(
+                "System 7 write requires granted free-access level 0",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_ready(&self) -> io::Result<()> {
+        if !self.ready {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "System 7 session requires a new connection",
+            ));
+        }
+        Ok(())
+    }
+
     async fn send_control(&mut self, control: u8) -> io::Result<()> {
         self.tunnel
             .send_cemi(&request_frame(self.source, self.target, 0xb0, &[control]))
@@ -214,16 +392,13 @@ impl Transport<'_> {
     }
 
     async fn table(&mut self, start_address: u16) -> io::Result<TableSnapshot> {
-        let mut bytes = self.request(Query::Memory(start_address, 1)).await?;
+        let mut bytes = self.read_memory(start_address, 1).await?;
         let declared_entries = bytes[0];
         // Both classic tables count two-byte entries. The address table's first
         // entry is its individual address. The end can never exceed 511 bytes.
         let length = 1 + 2 * usize::from(declared_entries);
-        while bytes.len() < length {
-            let address = start_address + bytes.len() as u16;
-            let count = (length - bytes.len()).min(CHUNK_SIZE) as u8;
-            let chunk = self.request(Query::Memory(address, count)).await?;
-            bytes.extend_from_slice(&chunk);
+        if length > 1 {
+            bytes.extend(self.read_memory(start_address + 1, length - 1).await?);
         }
         if start_address == ADDRESS_TABLE {
             let Some([high, low]) = bytes.get(1..3) else {
@@ -250,20 +425,30 @@ impl Transport<'_> {
         })
     }
 
-    async fn request(&mut self, query: Query) -> io::Result<Vec<u8>> {
+    async fn request(&mut self, query: Query<'_>) -> io::Result<Vec<u8>> {
+        self.check_ready()?;
+        // Cancellation or a failed exchange can leave a request in flight.
+        // Only a complete attributed response makes the sequence reusable.
+        self.ready = false;
         let mut tpdu = query.request();
-        tpdu[0] |= NUMBERED_DATA | (self.send_sequence << 2);
-        self.tunnel
-            .send_cemi(&request_frame(self.source, self.target, 0xbc, &tpdu))
-            .await?;
-        time::timeout(RESPONSE_TIMEOUT, self.wait_for_response(&tpdu, query))
+        self.send_numbered(&mut tpdu).await?;
+        let result = time::timeout(RESPONSE_TIMEOUT, self.wait_for_response(&tpdu, query))
             .await
-            .unwrap_or_else(|_| Err(timed_out(&format!("System 7 {} timed out", query.label()))))
+            .unwrap_or_else(|_| Err(timed_out(&format!("System 7 {} timed out", query.label()))));
+        self.ready = result.is_ok();
+        result
     }
 
-    async fn wait_for_response(&mut self, request: &[u8], query: Query) -> io::Result<Vec<u8>> {
+    async fn send_numbered(&mut self, tpdu: &mut [u8]) -> io::Result<()> {
+        tpdu[0] |= NUMBERED_DATA | (self.send_sequence << 2);
+        self.tunnel
+            .send_cemi(&request_frame(self.source, self.target, 0xbc, tpdu))
+            .await
+    }
+
+    async fn wait_for_response(&mut self, request: &[u8], query: Query<'_>) -> io::Result<Vec<u8>> {
         let mut acknowledged = false;
-        let mut answer = None;
+        let mut answer = matches!(query, Query::WriteMemory(..)).then(Vec::new);
         loop {
             let raw = self.tunnel.receive_cemi().await?;
             if let Some(frame) = individual_frame(&raw, 0x2e, self.source, self.target)? {
@@ -299,6 +484,9 @@ impl Transport<'_> {
                         self.send_control(ACK | (sequence << 2)).await?;
                         self.receive_sequence = next_sequence(sequence);
                         self.received_data = true;
+                        if self.take_write_echo(frame.tpdu) {
+                            continue;
+                        }
                         if let Some(data) = query.response(frame.tpdu)? {
                             answer = Some(data);
                         }
@@ -323,38 +511,149 @@ impl Transport<'_> {
             "The System 7 device closed its transport session",
         )
     }
+
+    fn take_write_echo(&mut self, tpdu: &[u8]) -> bool {
+        let Some((address, bytes)) = &self.optional_memory_echo else {
+            return false;
+        };
+        let [first, second, high, low, value @ ..] = tpdu else {
+            return false;
+        };
+        let echo = first & 3 == 2
+            && *second == (0x40 | bytes.len() as u8)
+            && [*high, *low] == address.to_be_bytes()
+            && value == bytes;
+        if echo {
+            self.optional_memory_echo = None;
+        }
+        echo
+    }
 }
 
 #[derive(Clone, Copy)]
-enum Query {
-    AssociationReference,
-    Memory(u16, u8),
+struct Property {
+    object: u8,
+    pid: u8,
+    start: u16,
+    elements: u8,
+    length: PropertyLength,
 }
 
-impl Query {
+#[derive(Clone, Copy)]
+enum PropertyLength {
+    Exact(usize),
+    Bounded(usize),
+}
+
+impl Property {
+    fn new(
+        object: u8,
+        pid: u8,
+        start: u16,
+        elements: u8,
+        length: PropertyLength,
+    ) -> io::Result<Self> {
+        let (PropertyLength::Exact(max_len) | PropertyLength::Bounded(max_len)) = length;
+        if !(1..=15).contains(&elements)
+            || (start == 0 && elements != 1)
+            || u32::from(start) + u32::from(elements) - 1 > 0x0fff
+            || !(1..=MAX_PROPERTY_VALUE).contains(&max_len)
+        {
+            return Err(bad_input(
+                "Invalid System 7 property coordinates or response length",
+            ));
+        }
+        Ok(Self {
+            object,
+            pid,
+            start,
+            elements,
+            length,
+        })
+    }
+
+    fn response(self, data: &[u8], written: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+        let [object, pid, count_and_index, index_low, value @ ..] = data else {
+            return Err(invalid("Truncated System 7 property response"));
+        };
+        let start = u16::from_be_bytes([count_and_index & 0x0f, *index_low]);
+        if (*object, *pid, start) != (self.object, self.pid, self.start) {
+            return Ok(None);
+        }
+        let elements = count_and_index >> 4;
+        if elements == 0 && value.is_empty() {
+            return Err(denied("The device declined the System 7 property request"));
+        }
+        let size_matches = match self.length {
+            PropertyLength::Exact(expected) => value.len() == expected || written == Some(value),
+            PropertyLength::Bounded(maximum) => (1..=maximum).contains(&value.len()),
+        };
+        if elements != self.elements || !size_matches {
+            return Err(invalid("Unexpected System 7 property response size"));
+        }
+        Ok(Some(value.to_vec()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Query<'a> {
+    Authorize,
+    Memory(u16, u8),
+    WriteMemory(u16, &'a [u8]),
+    Property(Property, Option<&'a [u8]>),
+}
+
+impl Query<'_> {
     fn label(self) -> String {
         match self {
-            Self::AssociationReference => "association table reference read".to_owned(),
-            Self::Memory(address, _) => format!("table read at 0x{address:04x}"),
+            Self::Authorize => "free-access authorization".to_owned(),
+            Self::Memory(address, _) => format!("memory read at 0x{address:04x}"),
+            Self::WriteMemory(address, _) => format!("memory write at 0x{address:04x}"),
+            Self::Property(property, write) => {
+                let operation = if write.is_some() { "write" } else { "read" };
+                format!(
+                    "property {operation} for object {}, PID {}",
+                    property.object, property.pid
+                )
+            }
         }
     }
 
     fn request(self) -> Vec<u8> {
         match self {
-            Self::AssociationReference => {
-                let [object, property, count] = ASSOCIATION_TABLE_LEAD;
-                vec![
-                    PROPERTY_READ[0],
-                    PROPERTY_READ[1],
-                    object,
-                    property,
-                    count,
-                    1,
-                ]
-            }
+            Self::Authorize => vec![0x03, 0xd1, 0, 0xff, 0xff, 0xff, 0xff],
             Self::Memory(address, count) => {
                 let [high, low] = address.to_be_bytes();
                 vec![MEMORY_READ[0], MEMORY_READ[1] | count, high, low]
+            }
+            Self::WriteMemory(address, data) => {
+                let [high, low] = address.to_be_bytes();
+                let mut request = vec![
+                    MEMORY_WRITE[0],
+                    MEMORY_WRITE[1] | data.len() as u8,
+                    high,
+                    low,
+                ];
+                request.extend_from_slice(data);
+                request
+            }
+            Self::Property(property, data) => {
+                let [first, second] = if data.is_some() {
+                    PROPERTY_WRITE
+                } else {
+                    PROPERTY_READ
+                };
+                let [index_high, index_low] = property.start.to_be_bytes();
+                let mut request = vec![
+                    first,
+                    second,
+                    property.object,
+                    property.pid,
+                    (property.elements << 4) | index_high,
+                    index_low,
+                ];
+                request.extend_from_slice(data.unwrap_or_default());
+                request
             }
         }
     }
@@ -364,19 +663,14 @@ impl Query {
             return Err(invalid("Truncated numbered System 7 response"));
         };
         match self {
-            Self::AssociationReference if first & 3 == 3 && *second == 0xd6 => {
-                let [2, 7, count_and_index, 1, value @ ..] = data else {
-                    return Ok(None);
-                };
-                if *count_and_index == 0 && value.is_empty() {
-                    return Err(denied(
-                        "The device declined the System 7 association table reference read",
-                    ));
+            Self::Authorize if first & 3 == 3 && *second == 0xd2 => {
+                if data.len() != 1 {
+                    return Err(invalid("Malformed System 7 authorization response"));
                 }
-                if *count_and_index != ASSOCIATION_TABLE_LEAD[2] || value.len() != 2 {
-                    return Err(invalid("Malformed System 7 association table reference"));
-                }
-                Ok(Some(value.to_vec()))
+                Ok(Some(data.to_vec()))
+            }
+            Self::Property(property, written) if first & 3 == 3 && *second == 0xd6 => {
+                property.response(data, written)
             }
             Self::Memory(address, count) if first & 3 == 2 && second & 0xc0 == 0x40 => {
                 let [high, low, value @ ..] = data else {
@@ -399,6 +693,15 @@ impl Query {
             _ => Ok(None),
         }
     }
+}
+
+fn check_memory_span(address: u16, length: usize) -> io::Result<()> {
+    if !(1..=MAX_MEMORY_SPAN).contains(&length)
+        || usize::from(address) + length > usize::from(u16::MAX) + 1
+    {
+        return Err(bad_input("Invalid System 7 memory range"));
+    }
+    Ok(())
 }
 
 fn next_sequence(sequence: u8) -> u8 {
@@ -482,6 +785,10 @@ fn check_link_confirmation(frame: IndividualFrame<'_>) -> io::Result<()> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn bad_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn denied(message: &str) -> io::Error {
@@ -607,6 +914,246 @@ mod tests {
         response.extend_from_slice(bytes);
         indication(stream, DEVICE, &response).await;
         expect_request(stream, &[0xc2 | sequence_bits]).await;
+    }
+
+    async fn authorize(stream: &mut TcpStream, level: u8) {
+        expect_request(stream, &[0x43, 0xd1, 0, 0xff, 0xff, 0xff, 0xff]).await;
+        indication(stream, DEVICE, &[0xc2]).await;
+        indication(stream, DEVICE, &[0x43, 0xd2, level]).await;
+        expect_request(stream, &[0xc2]).await;
+    }
+
+    #[tokio::test]
+    async fn reads_a_bounded_hardware_property_without_weakening_exact_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attach_transport(&mut stream).await;
+            expect_request(&mut stream, &[0x43, 0xd5, 0, 78, 0x10, 1]).await;
+            indication(&mut stream, DEVICE, &[0xc2]).await;
+            indication(&mut stream, DEVICE, &[0x43, 0xd6, 0, 77, 0x10, 1, 0xee]).await;
+            expect_request(&mut stream, &[0xc2]).await;
+            indication(
+                &mut stream,
+                DEVICE,
+                &[0x47, 0xd6, 0, 78, 0x10, 1, 1, 2, 3, 4, 5, 6],
+            )
+            .await;
+            expect_request(&mut stream, &[0xc6]).await;
+
+            expect_request(&mut stream, &[0x47, 0xd5, 0, 78, 0x10, 1]).await;
+            indication(&mut stream, DEVICE, &[0xc6]).await;
+            indication(
+                &mut stream,
+                DEVICE,
+                &[0x4b, 0xd6, 0, 78, 0x10, 1, 1, 2, 3, 4, 5, 6],
+            )
+            .await;
+            expect_request(&mut stream, &[0xca]).await;
+            detach(&mut stream, true).await;
+        };
+        let client = async {
+            let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                .await
+                .unwrap();
+            assert_eq!(
+                session
+                    .read_property_bounded(0, 78, 1, 1, 10)
+                    .await
+                    .unwrap(),
+                [1, 2, 3, 4, 5, 6]
+            );
+            assert_eq!(
+                session
+                    .read_property(0, 78, 1, 1, 10)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            session.close().await.unwrap();
+        };
+        time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn bounded_property_rejects_empty_overlong_or_wrong_count_values() {
+        let property = Property::new(0, 78, 1, 1, PropertyLength::Bounded(1)).unwrap();
+        for data in [
+            &[0, 78, 0x10, 1][..],
+            &[0, 78, 0x10, 1, 2, 3],
+            &[0, 78, 0x20, 1, 2],
+        ] {
+            assert_eq!(
+                property.response(data, None).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_memory_and_property_writes_and_sends_basic_restart_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let record = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attach_transport(&mut stream).await;
+            authorize(&mut stream, 0).await;
+            expect_request(&mut stream, &[0x46, 0x83, 0x44, 0, 0x12, 0x34, 0x56]).await;
+            indication(&mut stream, DEVICE ^ 1, &[0xc6]).await;
+            indication(&mut stream, DEVICE, &[0xc6]).await;
+            expect_request(&mut stream, &[0x4a, 0x01, 0x44, 0]).await;
+            // A write response may arrive late and must not verify the write.
+            indication(
+                &mut stream,
+                DEVICE,
+                &[0x46, 0x43, 0x44, 0, 0x12, 0x34, 0x56],
+            )
+            .await;
+            expect_request(&mut stream, &[0xc6]).await;
+            indication(&mut stream, DEVICE, &[0xca]).await;
+            indication(&mut stream, DEVICE, &[0x4a, 0x41, 0x44, 0, 0x12]).await;
+            expect_request(&mut stream, &[0xca]).await;
+            memory(&mut stream, 3, 0x4401, &[0x34, 0x56]).await;
+
+            let mut property = vec![0x53, 0xd7, 3, 5, 0x10, 1];
+            property.extend_from_slice(&record);
+            expect_request(&mut stream, &property).await;
+            indication(&mut stream, DEVICE, &[0xd2]).await;
+            property[1] = 0xd6;
+            indication(&mut stream, DEVICE, &property).await;
+            expect_request(&mut stream, &[0xd2]).await;
+            // Echoing the control record requires a separate state read.
+            expect_request(&mut stream, &[0x57, 0xd5, 3, 5, 0x10, 1]).await;
+            indication(&mut stream, DEVICE, &[0x57, 0xd6, 3, 5, 0x10, 1, 2]).await;
+            expect_request(&mut stream, &[0xd6]).await;
+            indication(&mut stream, DEVICE, &[0xd6]).await;
+            expect_request(&mut stream, &[0x5b, 0x80]).await;
+            detach(&mut stream, true).await;
+        };
+        let client = async {
+            let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                .await
+                .unwrap();
+            assert_eq!(
+                session
+                    .write_memory(0x4400, &[0x12])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            session.authorize_free_access().await.unwrap();
+            session
+                .write_memory(0x4400, &[0x12, 0x34, 0x56])
+                .await
+                .unwrap();
+            assert_eq!(
+                session
+                    .write_property(3, 5, 1, 1, &record, 1)
+                    .await
+                    .unwrap(),
+                [2]
+            );
+            session.restart().await.unwrap();
+            assert_eq!(
+                session.read_memory(0x4400, 1).await.unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            session.close().await.unwrap();
+        };
+        time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mismatched_memory_readback_stops_writes_and_allows_cleanup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attach_transport(&mut stream).await;
+            authorize(&mut stream, 0).await;
+            expect_request(&mut stream, &[0x46, 0x81, 0x40, 0, 0x08]).await;
+            indication(&mut stream, DEVICE, &[0xc6]).await;
+            expect_request(&mut stream, &[0x4a, 2, 0x40, 0]).await;
+            indication(&mut stream, DEVICE, &[0xca]).await;
+            // Receive sequence 1, independent of the outgoing sequence 2.
+            indication(&mut stream, DEVICE, &[0x46, 0x42, 0x40, 0, 0x07, 0x11]).await;
+            expect_request(&mut stream, &[0xc6]).await;
+            detach(&mut stream, true).await;
+        };
+        let client = async {
+            let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                .await
+                .unwrap();
+            session.authorize_free_access().await.unwrap();
+            let error = session.write_memory(0x4000, &[0x08]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("readback differs"));
+            assert_eq!(
+                session.restart().await.unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            session.close().await.unwrap();
+        };
+        time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn does_not_repeat_a_write_after_an_uncertain_transport_outcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attach_transport(&mut stream).await;
+            authorize(&mut stream, 0).await;
+            expect_request(&mut stream, &[0x46, 0x81, 0x42, 1, 0x03]).await;
+            indication(&mut stream, DEVICE ^ 1, &[0xc6]).await;
+            indication(&mut stream, DEVICE, &[0x81]).await;
+            detach(&mut stream, false).await;
+        };
+        let client = async {
+            let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                .await
+                .unwrap();
+            session.authorize_free_access().await.unwrap();
+            assert_eq!(
+                session
+                    .write_memory(0x4201, &[0x03])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+            assert_eq!(
+                session
+                    .write_memory(0x4201, &[0x03])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotConnected
+            );
+            session.close().await.unwrap();
+        };
+        time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
 | Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. An optional property inspection reports individual outcomes for a bounded set of standard device properties. Descriptor readback and property queries were verified on a real TP1 device. |
 | System 7 table readback and planning | Capture the current group address and association tables from the supported `0x0705` layout. Project new links over the observed baseline for the supported MDT application. Verified table reads against real TP1 hardware. |
+| System 7 table-only download | Preview and apply add-only links for switch object 60, feedback object 61, and LED object 98 on the supported MDT BE-TA55P8.02 application. The command uses live tables, saves a private backup, and verifies the result after restart. Verified on a real TP1 keypad. |
 | Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
 The browser planner and migration tools work on project files. KNX management runs through separate CLI commands. The specification tracks application and parameter downloads, broader device readback, and the remaining acceptance criteria.
@@ -148,7 +149,19 @@ cargo run --locked -- plan-system7-links 1.1.20 --readback tables.json \
   --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
 ```
 
-The readback requires the matching table layout and verifies the device address stored in its group address table. The offline planner uses the current device associations and the addresses in the supplied projects. It adds links only to unassigned objects and preserves the order of other associations. Verify the installed application ID and the intended object roles independently. Application and object-table programming are separate acceptance criteria.
+The readback requires the matching table layout and verifies the device address stored in its group address table. The offline planner uses the current device associations and the addresses in the supplied projects. It adds links only to unassigned objects and preserves the order of other associations. Verify the installed application ID and the intended object roles independently.
+
+### Apply new links to the supported MDT keypad
+
+Run `download-system7-links` to preview the live change. This command checks the hardware type, installed application, load states, object roles, and current associations. You can supply `--serial` if the device exposes a production serial number. Supply each relevant existing project with `--baseline-project` to reserve its group addresses.
+
+```sh
+cargo run --locked -- download-system7-links 1.1.20 \
+  --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
+  --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
+```
+
+Apply the preview by repeating the command with `--apply PLAN_ID --backup /private/path/keypad-tables.json`. The device state must still match the preview. The partial download preserves the device address, earlier associations, and parameter memory. The keypad restarts briefly. A verified report checks the new tables and the original parameter digest after reconnecting.
 
 The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 

@@ -121,7 +121,7 @@ pub(crate) async fn program_address(
     result
 }
 
-fn lock_gateway(gateway: SocketAddr) -> io::Result<File> {
+pub(crate) fn lock_gateway(gateway: SocketAddr) -> io::Result<File> {
     let ip = gateway.ip();
     if !ip.is_ipv4() {
         return Err(io::Error::new(
@@ -139,7 +139,7 @@ fn lock_gateway(gateway: SocketAddr) -> io::Result<File> {
     lock.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::WouldBlock,
-            "Address programming is already running on this gateway.",
+            "Device programming is already running on this gateway.",
         ),
         TryLockError::Error(error) => error,
     })?;
@@ -376,7 +376,7 @@ impl<'a> LData<'a> {
     }
 }
 
-fn parse_serial(input: &str) -> io::Result<[u8; 6]> {
+pub(crate) fn parse_serial(input: &str) -> io::Result<[u8; 6]> {
     let digits: Vec<_> = input
         .trim()
         .bytes()

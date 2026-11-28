@@ -155,6 +155,8 @@ For reconstruction, the service decodes readable parameters using the matching p
 
 The current System 7 reader verifies the table reference and embedded individual address before returning address and association evidence for the supported layout. The add-only planner uses this evidence to preserve existing associations and reject occupied objects or group addresses. For commissioning, verify each live communication object's role and flags, compile the matching group object descriptors, and demonstrate recovery from interruption for the exact application profile.
 
+The first table-only profile covers the switch, toggle feedback, and status LED roles of the MDT BE-TA55P8.02 application `M-0083_A-0224-20-FC8F`. The preview is tied to fresh readback and the requested links. Applying it saves the three configuration segments in a private backup and verifies the tables and parameter digest after restart. Keep this profile's acceptance evidence separate from full application and parameter downloads under P13.
+
 ## Collaboration and version control
 
 Two people can work on the same project concurrently. Changes are based on a specific project revision. If the revision has advanced, the service offers a three-way comparison of the common revision and both edits. Independent changes can be merged after validation. Edits to the same value or dependent function are shown as conflicts. The browser and CLI handle stale revisions in the same way.

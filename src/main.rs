@@ -8,6 +8,8 @@ mod monitor;
 mod project;
 mod project_merge;
 mod store;
+mod system7_download;
+mod system7_image;
 mod system7_readback;
 mod system7_tables;
 mod telegram;
@@ -125,6 +127,26 @@ enum Command {
         application: String,
         #[arg(long, required = true, value_name = "OBJECT=ADDRESS", value_parser = parse_system7_link)]
         link: Vec<system7_tables::NewLink>,
+    },
+    /// Preview or apply a table-only link download for the supported MDT keypad.
+    DownloadSystem7Links {
+        #[arg(value_name = "DEVICE_ADDRESS")]
+        address: String,
+        /// The expected six-byte serial number, if the device reports one.
+        #[arg(long)]
+        serial: Option<String>,
+        #[arg(long, required = true, value_name = "PROJECT")]
+        baseline_project: Vec<PathBuf>,
+        #[arg(long, required = true, value_name = "OBJECT=ADDRESS", value_parser = parse_system7_link)]
+        link: Vec<system7_tables::NewLink>,
+        /// Apply only if a fresh preview produces this exact plan ID.
+        #[arg(long, requires = "backup", value_name = "PLAN_ID")]
+        apply: Option<String>,
+        /// A new file for the private recovery snapshot.
+        #[arg(long, requires = "apply", value_name = "JSON")]
+        backup: Option<PathBuf>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
     },
     /// Plan or program the individual address of a device identified by serial number.
     ProgramAddress {
@@ -339,15 +361,39 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("Open table snapshot {}", readback.display()))?,
                 ))
                 .with_context(|| format!("Parse table snapshot {}", readback.display()))?;
-            let mut unavailable = BTreeSet::new();
-            for path in baseline_project {
-                for group in Project::load(&path)?.group_addresses {
-                    unavailable.insert(parse_group_address(&group.address)?);
-                }
-            }
+            let unavailable = existing_groups(&baseline_project)?;
             let plan =
                 system7_tables::plan_new_links(&snapshot.decoded()?, target, &link, &unavailable)?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Command::DownloadSystem7Links {
+            address,
+            serial,
+            baseline_project,
+            link,
+            apply,
+            backup,
+            connection,
+        } => {
+            let Some(connection) = connection.connection()? else {
+                bail!("A System 7 download preview requires --gateway and --tunnel-address.");
+            };
+            let unavailable = existing_groups(&baseline_project)?;
+            let request = system7_download::Request {
+                gateway: connection.gateway,
+                tunnel_address: connection.individual_address,
+                target: parse_individual_address(&address)?,
+                serial: serial
+                    .as_deref()
+                    .map(commission::parse_serial)
+                    .transpose()?,
+                links: &link,
+                unavailable_groups: &unavailable,
+            };
+            let report =
+                system7_download::download(request, apply.as_deref().zip(backup.as_deref()))
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::ProgramAddress {
             serial,
@@ -416,6 +462,16 @@ fn parse_system7_link(value: &str) -> Result<system7_tables::NewLink> {
             .context("Object number must be between 0 and 255")?,
         group_address: parse_group_address(address)?,
     })
+}
+
+fn existing_groups(project_files: &[PathBuf]) -> Result<BTreeSet<u16>> {
+    let mut group_addresses = BTreeSet::new();
+    for path in project_files {
+        for group in Project::load(path)?.group_addresses {
+            group_addresses.insert(parse_group_address(&group.address)?);
+        }
+    }
+    Ok(group_addresses)
 }
 
 async fn terminal_monitor(
