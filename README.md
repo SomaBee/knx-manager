@@ -2,69 +2,69 @@
 
 [![CI](https://github.com/SomaBee/knx-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/SomaBee/knx-manager/actions/workflows/ci.yml)
 
-KNX Manager ist ein lokales Engineering-Werkzeug zum Planen, Dokumentieren, Diagnostizieren und Programmieren von KNX-Anlagen. In der normalen Browseransicht arbeitest du mit benannten Tasten, Geräten und Funktionen. Gruppenadressen verwaltet das Programm im Hintergrund. Für Protokollanalyse, Adressen und Datentypen gibt es eine Expertenansicht.
+KNX Manager is a local engineering tool for planning, documenting, diagnosing, and commissioning KNX installations. The main browser view lets you work with named buttons, devices, and functions. KNX Manager handles group addresses behind the scenes. Expert view exposes protocol diagnostics, addresses, and data types.
 
-Das Produktziel ist die fachliche Abdeckung des gesamten KNX-Anlagenlebenszyklus, vom Hausplan bis zur Inbetriebnahme und Übergabe. Als Referenz dient der Funktionsumfang von ETS6 Professional. KNX Manager verwendet eigene, versionierbare YAML-Projekte und verbindet das Engineering mit Home Assistant. Die Bedienoberfläche wird vom lokalen Rust-Dienst ausgeliefert. [Gesamtspezifikation](SPEC.md)
+The goal is to support the full lifecycle of a KNX installation, from floor plans to commissioning and handover. ETS6 Professional serves as the reference for the feature set. KNX Manager uses its own YAML project format designed for version control, integrates with Home Assistant, and serves the browser interface from a local Rust service. [Full specification](SPEC.md)
 
-## Was heute funktioniert
+## What works today
 
-| Bereich | Aktueller Stand |
+| Area | What works today |
 | --- | --- |
-| Projekt und Planer | Native YAML-Projekte anlegen und validieren. Im Browser Mehrfachtaster mit einer oder mehreren Schaltfunktionen verbinden, Gruppenadressen automatisch reservieren und Änderungen atomar speichern. |
-| Home-Assistant-Import | KNX-Konfiguration, Bereichsregister, hinterlegte Geräte und Gruppen sowie passive Busbeobachtungen in ein neues Projekt übernehmen. Eindeutige und widersprüchliche Angaben bleiben anhand ihrer Quelle nachvollziehbar. |
-| Telegrammmonitor | Passiv über KNXnet/IP-TCP mithören. Quell- und Zieladressen, Dienst, Rohdaten und Werte für unterstützte DPTs im Browser oder als JSON ausgeben. Auf einer realen KNX-Anlage geprüft. |
-| Aktive Geräteabfrage | Einen Gerätedeskriptor Typ 0 für eine bestimmte Individualadresse lesen. Maskenversion, Medium und Rohantwort ausgeben. Auf einem realen TP1-Gerät geprüft. |
-| Physikalische Adresse | Einen Adresswechsel per Seriennummer als Vorschau planen und im expliziten Ausführungsmodus auf unverschlüsselten, direkt angeschlossenen TP-Segmenten anwenden. Schreibauftrag und anschließendes Rücklesen sind simuliert geprüft. |
+| Projects and planner | Create and validate native YAML projects. In the browser, assign one or more switching functions to individual buttons on a multi-button switch. The planner reserves group addresses automatically and saves changes atomically. |
+| Home Assistant import | Create a new project from KNX configuration, the area registry, cataloged devices and groups, and passive bus observations. Imported data retains its source, including conflicting entries. |
+| Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
+| Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. Verified on a real TP1 device. |
+| Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
-Die Planung im Browser und der HA-Import arbeiten auf Projektdateien. Das KNX-Management hat gesonderte CLI-Befehle. Applikations- und Parameterdownloads, der vollständige Ausleseumfang und die übrigen Abnahmen stehen in der Spezifikation.
+The browser planner and Home Assistant import work on project files. KNX management runs through separate CLI commands. Application and parameter downloads, broader device readback, and the remaining acceptance criteria are tracked in the specification.
 
-## Geplante Funktionen
+## Planned features
 
-- **Hausplan und Funktionen.** Räume und Geräte grafisch dokumentieren, Einbau- und Wirkungsorte verknüpfen und Home Assistant in beiden Richtungen anbinden.
-- **Gerätekatalog und Auslesen.** Herstellerprofile, dynamische Parameter und Kommunikationsobjekte abbilden. Adress-, Assoziations- und Kommunikationsobjekttabellen auslesen und den Gerätestand mit dem Projekt vergleichen.
-- **Inbetriebnahme.** Applikationen, Parameter und Gruppentabellen je geprüftem Geräteprofil laden. Koppler und Filtertabellen berücksichtigen, Teilerfolge dokumentieren und Änderungen zurücklesen.
-- **Professioneller Betrieb.** Zusammenführen paralleler Änderungen, Projektarchive, Berichte, Sicherung und Wiederherstellung, KNX Secure, IoT und zusätzliche Schnittstellen.
+- **Floor plans and functions.** Map rooms and devices, connect installation locations to the functions they control, and integrate Home Assistant in both directions.
+- **Device catalog and readback.** Support manufacturer profiles, dynamic parameters, and communication objects. Read address, association, and communication object tables and compare the device state with the project.
+- **Commissioning.** Load applications, parameters, and group tables for verified device profiles. Account for couplers and filter tables, record partial successes, and read back changes.
+- **Professional workflows.** Merge concurrent edits, manage project archives, generate reports, back up and restore projects, and support KNX Secure, KNX IoT, and additional interfaces.
 
-Der vollständige Katalog enthält 24 Funktionsbereiche mit Abnahmekriterien für Kernabläufe, Geräteprofile und Herstelleradapter. [Funktionskatalog in der Spec](SPEC.md#funktionskatalog-und-abnahmekriterien)
+The full catalog covers 24 feature areas with acceptance criteria for core workflows, device profiles, and manufacturer adapters. [Feature catalog and acceptance criteria](SPEC.md#feature-catalog-and-acceptance-criteria)
 
-## Lokal starten
+## Run locally
 
-Voraussetzungen sind Rust mit Cargo ab Version 1.89 und ein aktueller Browser. Der Planer funktioniert auch ohne KNX-Gateway.
+You need Rust 1.89 or newer with Cargo and a current browser. You can use the planner without a KNX gateway.
 
 ```sh
-cargo run --locked -- init project.yaml --name "Meine KNX-Anlage"
+cargo run --locked -- init project.yaml --name "My KNX installation"
 cargo run --locked -- validate project.yaml
 cargo run --locked -- serve project.yaml
 ```
 
-Nach einem Build können dieselben Befehle direkt mit `./target/debug/knx-manager` ausgeführt werden, etwa `./target/debug/knx-manager serve project.yaml`.
+After building, you can run the same commands with the binary directly, for example `./target/debug/knx-manager serve project.yaml`.
 
-Die Projektansicht ist unter [localhost:8787](http://127.0.0.1:8787) erreichbar. Benenne einen Schalter und eine Aktorfunktion und zieh die Funktion auf die gewünschte Taste. Mit Tastatur oder Touchscreen wählst du beide nacheinander aus. Mehrere Schaltziele an derselben Taste verwenden eine gemeinsame Gruppenadresse.
+Open the project at [localhost:8787](http://127.0.0.1:8787). Name a switch and an actuator function, then drag the function onto the desired button. For keyboard or touchscreen use, select the two items in sequence. Multiple switching targets assigned to the same button share a group address. Open **Expertenansicht** in the current interface to see technical details.
 
-Die Zuordnung wird im YAML gespeichert. Beim Speichern einer Änderung formatiert der Planer die YAML-Datei neu. Kommentare können dabei entfallen.
+The planner saves assignments in YAML. Saving an edit reformats the YAML file and may remove comments.
 
-### Den eigenen Adressbereich einstellen
+### Configure the address range
 
-Der Planer reserviert selbst eine Schaltadresse. Ein weiterer Schalter am gleichen Aktor verwendet die vorhandene Adresse. Standardmäßig reserviert der Planer innerhalb von `15/0/1` bis `15/0/255`. Bei Bedarf kann der Bereich im YAML mit `allocation.start` und `allocation.end` festgelegt werden. Der Planer überspringt Adressen aus dem Projekt und Adressen, die der Monitor in dieser Sitzung bereits gesehen hat. Für eine bestehende Anlage einen geeigneten Bereich anhand des bekannten Bestands auswählen.
+The planner reserves a group address for switching. Additional switches linked to the same actuator reuse its address. The default range is `15/0/1` through `15/0/255`. To change it, set `allocation.start` and `allocation.end` in the YAML. The planner skips addresses used in the project and addresses the monitor has seen during the current session. For an existing installation, choose a range based on the known addresses already in use.
 
 ```yaml
 schema_version: 1
-name: Meine KNX-Anlage
+name: My KNX installation
 allocation:
   start: "15/0/1"
   end: "15/0/255"
 group_addresses:
   - id: beispiel-licht
     address: "1/0/1"
-    name: Lichtstatus
+    name: Light status
     dpt: "1.001"
 ```
 
-Gruppenadressen können in Zwei- oder Dreiebenen-Notation oder als Dezimalwert angegeben werden. IDs und numerische Adressen müssen eindeutig sein. Ein fehlender DPT lässt den Gruppenwert im Monitor als Rohdaten sichtbar.
+You can enter group addresses in two-level or three-level notation or as decimal values. IDs and numeric addresses must be unique. The monitor displays raw group values when a group address has no assigned DPT.
 
-## Telegramme empfangen
+## Receive telegrams
 
-Gateway- und Individualadresse in den Beispielen durch die eigene KNXnet/IP-Schnittstelle und einen freien TCP-Tunnelplatz ersetzen. Beide Parameter müssen für Live-Betrieb angegeben werden.
+Replace the example gateway and individual address with your KNXnet/IP interface and the address of a free TCP tunnel endpoint. Live monitoring requires both arguments.
 
 ```sh
 cargo run --locked -- monitor --project project.yaml \
@@ -74,18 +74,18 @@ cargo run --locked -- serve project.yaml \
   --gateway 192.0.2.10:3671 --tunnel-address 1.1.3
 ```
 
-Mit `monitor --json` erhält man ein JSON-Objekt je Ereignis. Ohne Dauer läuft der Monitor bis Strg+C. Der Dienst verwendet nur KNXnet/IP-Verbindungssteuerung, um vorhandene Telegramme zu empfangen. Acht Untertypen sind in dieser Ausbaustufe dekodierbar. Die übrigen Werte bleiben als Rohdaten verfügbar. Die Planer-Zuordnungen gelten für das lokale Projekt.
+`monitor --json` prints one JSON object per event. Without `--duration`, the monitor runs until you press Ctrl+C. The service uses KNXnet/IP connection control to receive existing telegrams. It can currently decode eight DPT subtypes and shows the remaining values as raw data. Planner assignments belong to the local project file.
 
-## Eine bestehende Anlage übernehmen
+## Import an existing installation
 
 ```sh
 cargo run --locked -- import-home zuhause.yaml \
   --ha-knx knx.yaml --areas bereiche.json --ha-context knx-kontext.json --bus beobachtungen.ndjson
 ```
 
-`--ha-knx` nimmt den KNX-Abschnitt oder eine eigenständige HA-KNX-Datei an. `--areas` erwartet ein bereinigtes JSON-Register mit den Listen `areas`, `devices` und `entities`. `--ha-context` nimmt einen aufbereiteten HA-KNX-Projektkontext mit den Listen `devices`, `groups` und `objects` sowie `topology` und `group_ranges` an. `--bus` übernimmt NDJSON aus dem passiven Monitor. Die drei Ergänzungen sind optional. Die importierte Herkunft bleibt im Projekt sichtbar. Der Import legt eine neue Datei an und kann vor dem Öffnen mit `validate` geprüft werden. [Importmodell und Beispiele](src/home_import.rs)
+`--ha-knx` accepts a Home Assistant `knx` section or a standalone Home Assistant KNX YAML file. `--areas` accepts a sanitized JSON registry with `areas`, `devices`, and `entities` lists. `--ha-context` accepts a prepared Home Assistant KNX project context with `devices`, `groups`, and `objects` lists as well as `topology` and `group_ranges`. `--bus` accepts NDJSON from the passive monitor. These three supplementary inputs are optional. The new project retains the source of imported data. The command creates a new file, which you can check with `validate` before opening it. [Import model and examples](src/home_import.rs)
 
-## Gerät lesen und Adressvergabe vorbereiten
+## Read a device descriptor and plan an address change
 
 ```sh
 cargo run --locked -- device-info 1.1.20 \
@@ -95,9 +95,9 @@ cargo run --locked -- program-address \
   --serial 00A1B2C3D4E5 --current 1.1.20 --to 1.1.21
 ```
 
-`device-info` sendet eine gezielte aktive Leseanfrage und gibt Gerätedeskriptor, Medium und Maskenversion als JSON aus. `program-address` zeigt mit den Beispielwerten einen Plan an. Zum Anwenden benötigt der Befehl `--apply`, `--target-verified-free`, eine eigene Tunneladresse und die genaue Seriennummer des Geräts. Der aktuelle Schreibpfad gilt für unverschlüsselte Seriennummernvergabe auf einem direkt angeschlossenen TP-Segment. Er liest die Seriennummer vor und nach dem Schreibauftrag. Die Option für die freie Zieladresse setzt voraus, dass die Adresse im Anlagenbestand einschließlich reservierter Tunnelplätze frei ist und die Linie währenddessen vom ausführenden Werkzeug programmiert wird.
+`device-info` sends a targeted read request and reports the device descriptor, medium, and mask version as JSON. The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 
-## Entwicklung und Dokumentation
+## Development and documentation
 
 ```sh
 cargo fmt --check
@@ -105,4 +105,4 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Die CI prüft den Code unter Linux, macOS und Windows. Der Abschnitt **Was heute funktioniert** wird zusammen mit Änderungen am verfügbaren Funktionsumfang aktualisiert. Neue Anforderungen, Geräteabdeckung und Abnahmekriterien werden in der [Spezifikation](SPEC.md) weitergeführt. Dort ist festgelegt, wie wir Planung, Simulatorprüfung und Freigabe auf echten Geräten kennzeichnen.
+CI checks the code on Linux, macOS, and Windows. We update **What works today** as the working feature set changes. The [specification](SPEC.md) tracks new requirements, device coverage, and acceptance criteria. It defines how we record planned work, simulator results, and hardware verification for each supported configuration.
