@@ -15,11 +15,11 @@ pub fn edit_project(
     edit: impl FnOnce(&mut Project) -> Result<(), ProjectError>,
 ) -> Result<Project> {
     let path = fs::canonicalize(path)
-        .with_context(|| format!("Projektpfad {} auflösen", path.display()))?;
-    let directory = path.parent().context("Projektverzeichnis fehlt")?;
+        .with_context(|| format!("Resolve project path {}", path.display()))?;
+    let directory = path.parent().context("Missing project directory")?;
     let mut lock_name = path
         .file_name()
-        .context("Projektdateiname fehlt")?
+        .context("Missing project filename")?
         .to_os_string();
     lock_name.push(".knx.lock");
     let lock_path = directory.join(lock_name);
@@ -31,20 +31,20 @@ pub fn edit_project(
         .create(true)
         .truncate(false)
         .open(&lock_path)
-        .with_context(|| format!("Projektsperre {} öffnen", lock_path.display()))?;
+        .with_context(|| format!("Open project lock {}", lock_path.display()))?;
     lock.lock()
-        .with_context(|| format!("Projekt {} sperren", path.display()))?;
+        .with_context(|| format!("Lock project {}", path.display()))?;
 
     if !fs::symlink_metadata(&path)?.is_file() {
-        anyhow::bail!("{} ist keine reguläre Projektdatei", path.display());
+        anyhow::bail!("{} must be a regular project file", path.display());
     }
     let original = fs::read_to_string(&path)
-        .with_context(|| format!("Projekt {} als UTF-8 lesen", path.display()))?;
+        .with_context(|| format!("Read project {} as UTF-8", path.display()))?;
     let mut project = Project::from_yaml(&original, &path)?;
-    let before = serde_yaml_ng::to_string(&project).context("Projektzustand erfassen")?;
+    let before = serde_yaml_ng::to_string(&project).context("Capture the current project state")?;
     edit(&mut project)?;
     project.validate()?;
-    let updated = serde_yaml_ng::to_string(&project).context("Projekt als YAML schreiben")?;
+    let updated = serde_yaml_ng::to_string(&project).context("Serialize the project as YAML")?;
 
     if updated == before {
         ensure_unchanged(&path, original.as_bytes())?;
@@ -52,39 +52,39 @@ pub fn edit_project(
     }
 
     let mut replacement = NamedTempFile::new_in(directory)
-        .with_context(|| format!("Temporäre Projektdatei in {} anlegen", directory.display()))?;
+        .with_context(|| format!("Create a temporary project file in {}", directory.display()))?;
     replacement
         .write_all(updated.as_bytes())
-        .context("Temporäre Projektdatei schreiben")?;
+        .context("Write the temporary project file")?;
     let permissions = fs::metadata(&path)
-        .with_context(|| format!("Dateirechte von {} lesen", path.display()))?
+        .with_context(|| format!("Read permissions from {}", path.display()))?
         .permissions();
     replacement
         .as_file()
         .set_permissions(permissions)
-        .context("Dateirechte auf die temporäre Projektdatei übertragen")?;
+        .context("Copy permissions to the temporary project file")?;
     replacement
         .as_file()
         .sync_all()
-        .context("Temporäre Projektdatei synchronisieren")?;
+        .context("Sync the temporary project file")?;
 
     ensure_unchanged(&path, original.as_bytes())?;
     replacement
         .persist(&path)
         .map_err(|failure| failure.error)
-        .with_context(|| format!("Projektdatei {} ersetzen", path.display()))?;
+        .with_context(|| format!("Replace project file {}", path.display()))?;
     Ok(project)
 }
 
 fn ensure_unchanged(path: &Path, original: &[u8]) -> Result<()> {
     if !fs::symlink_metadata(path)?.is_file()
-        || fs::read(path).with_context(|| format!("Projekt {} erneut lesen", path.display()))?
+        || fs::read(path).with_context(|| format!("Re-read project {}", path.display()))?
             != original
     {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             format!(
-                "Projekt {} wurde während der Bearbeitung extern geändert",
+                "Project {} changed outside this process during the edit",
                 path.display()
             ),
         )

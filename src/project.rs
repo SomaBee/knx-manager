@@ -295,10 +295,10 @@ impl fmt::Display for ProjectError {
             Self::Yaml { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::UnsupportedSchema(version) => write!(
                 formatter,
-                "Projekt-Schemaversion {version} wird nicht unterstützt (erwartet: {SCHEMA_VERSION})"
+                "Unsupported project schema version {version} (expected {SCHEMA_VERSION})"
             ),
             Self::InvalidGroupAddress(address) => {
-                write!(formatter, "Ungültige KNX-Gruppenadresse {address:?}")
+                write!(formatter, "Invalid KNX group address {address:?}")
             }
             Self::Invalid(message) => formatter.write_str(message),
         }
@@ -392,20 +392,22 @@ impl Project {
         validate_schema(self.schema_version)?;
         self.allocation_range()?;
         if self.name.trim().is_empty() {
-            return Err(ProjectError::Invalid("Der Projektname fehlt".to_owned()));
+            return Err(ProjectError::Invalid(
+                "The project name is required".to_owned(),
+            ));
         }
 
         let mut groups = HashMap::new();
         for group in &self.group_addresses {
             if group.id.trim().is_empty() || group.name.trim().is_empty() {
                 return Err(ProjectError::Invalid(format!(
-                    "Gruppenadresse {:?} braucht eine ID und einen Namen",
+                    "Group address {:?} requires an ID and a name",
                     group.address
                 )));
             }
             if groups.insert(group.id.as_str(), group).is_some() {
                 return Err(ProjectError::Invalid(format!(
-                    "Gruppenadressen-ID {:?} ist doppelt vergeben",
+                    "Duplicate group address ID {:?}",
                     group.id
                 )));
             }
@@ -428,13 +430,13 @@ impl Project {
                 })
             {
                 return Err(ProjectError::Invalid(format!(
-                    "Ungültige Home-Assistant-Entität {:?}",
+                    "Invalid Home Assistant entity {:?}",
                     binding.entity_id
                 )));
             }
             if binding.command.is_none() && binding.state.is_none() {
                 return Err(ProjectError::Invalid(format!(
-                    "Home-Assistant-Entität {:?} braucht eine Befehls- oder Zustandszuordnung",
+                    "Home Assistant entity {:?} requires a command or state binding",
                     binding.entity_id
                 )));
             }
@@ -450,7 +452,7 @@ impl Project {
             {
                 if !groups.contains_key(group_id.as_str()) {
                     return Err(ProjectError::Invalid(format!(
-                        "Home-Assistant-Entität {:?} verweist auf die unbekannte Gruppenadressen-ID {group_id:?}",
+                        "Home Assistant entity {:?} refers to unknown group address ID {group_id:?}",
                         binding.entity_id
                     )));
                 }
@@ -468,25 +470,25 @@ impl Project {
         for point in &self.planning_points {
             if point.id.trim().is_empty() || point.name.trim().is_empty() {
                 return Err(ProjectError::Invalid(
-                    "Ein Planungspunkt braucht eine ID und einen Namen".to_owned(),
+                    "A planning point requires an ID and a name".to_owned(),
                 ));
             }
             if points.insert(point.id.as_str(), point.kind).is_some() {
                 return Err(ProjectError::Invalid(format!(
-                    "Planungspunkt-ID {:?} ist doppelt vergeben",
+                    "Duplicate planning point ID {:?}",
                     point.id
                 )));
             }
             if point.kind == PlanningKind::Actuator && !point.buttons.is_empty() {
                 return Err(ProjectError::Invalid(format!(
-                    "Aktor {:?} kann keine Tasten enthalten",
+                    "Actuator {:?} cannot have buttons",
                     point.id
                 )));
             }
             for button in &point.buttons {
                 if button.id.trim().is_empty() || button.name.trim().is_empty() {
                     return Err(ProjectError::Invalid(format!(
-                        "Eine Taste an Schalter {:?} braucht eine ID und einen Namen",
+                        "A button on switch {:?} requires an ID and a name",
                         point.id
                     )));
                 }
@@ -495,7 +497,7 @@ impl Project {
                     .is_some()
                 {
                     return Err(ProjectError::Invalid(format!(
-                        "Planungspunkt-ID {:?} ist doppelt vergeben",
+                        "Duplicate planning point ID {:?}",
                         button.id
                     )));
                 }
@@ -508,7 +510,7 @@ impl Project {
             let group_id = link.group_address_id.as_str();
             let group = groups.get(group_id).ok_or_else(|| {
                 ProjectError::Invalid(format!(
-                    "Planungsverknüpfung verweist auf die unbekannte Gruppenadressen-ID {group_id:?}"
+                    "A planning link refers to unknown group address ID {group_id:?}"
                 ))
             })?;
             let switching = group
@@ -520,7 +522,7 @@ impl Project {
                 });
             if !switching {
                 return Err(ProjectError::Invalid(format!(
-                    "Planungsverknüpfung mit Gruppenadresse {:?} benötigt DPT 1.001",
+                    "The planning link for group address {:?} requires DPT 1.001",
                     group.address
                 )));
             }
@@ -528,7 +530,7 @@ impl Project {
             let actuator_id = link.actuator_id.as_str();
             if !pairs.insert((switch_id, actuator_id)) {
                 return Err(ProjectError::Invalid(format!(
-                    "Planungsverknüpfung {switch_id:?} → {actuator_id:?} ist doppelt eingetragen"
+                    "Duplicate planning link from {switch_id:?} to {actuator_id:?}"
                 )));
             }
             for (id, kind) in [
@@ -540,7 +542,7 @@ impl Project {
                     && previous != group_id
                 {
                     return Err(ProjectError::Invalid(format!(
-                        "Planungspunkt {id:?} verwendet verschiedene Gruppenadressen {previous:?} und {group_id:?}"
+                        "Planning point {id:?} uses conflicting group addresses {previous:?} and {group_id:?}"
                     )));
                 }
             }
@@ -552,7 +554,7 @@ impl Project {
         let name = name.trim();
         if name.is_empty() {
             return Err(ProjectError::Invalid(
-                "Der Name des Planungspunkts fehlt".to_owned(),
+                "The planning point name is required".to_owned(),
             ));
         }
         let fallback = match kind {
@@ -577,10 +579,16 @@ impl Project {
             .ok_or_else(|| unknown_planning_id(switch_id))?;
         let switch = &self.planning_points[index];
         require_planning_kind(Some(switch.kind), switch_id, PlanningKind::Switch)?;
-        // The planning point itself represents Taste 1, including in existing files.
+        // The planning point itself represents Button 1, including in existing files.
         let (number, name) = (2_u64..)
-            .map(|number| (number, format!("Taste {number}")))
-            .find(|(_, name)| !switch.buttons.iter().any(|button| button.name == *name))
+            .map(|number| (number, format!("Button {number}")))
+            .find(|(number, name)| {
+                let legacy_name = format!("Taste {number}");
+                !switch
+                    .buttons
+                    .iter()
+                    .any(|button| button.name == *name || button.name == legacy_name)
+            })
             .expect("A finite collection of buttons always has an unused number");
         let id = unique_id(&format!("{switch_id}-taste-{number}"), "taste", |id| {
             self.planning_endpoint(id).is_some()
@@ -637,7 +645,7 @@ impl Project {
         let group_address_id = match (switch_group, actuator_group) {
             (Some(first), Some(second)) if first != second => {
                 return Err(ProjectError::Invalid(
-                    "Diese Taste und diese Funktion sind bereits getrennt verbunden. Wähle eine freie Taste oder Funktion."
+                    "This button and function already belong to separate links. Choose an unassigned button or function."
                         .to_owned(),
                 ));
             }
@@ -647,9 +655,7 @@ impl Project {
                 let address = self
                     .allocation_range()?
                     .find(|address| !used.contains_key(address) && !observed.contains(address))
-                    .ok_or_else(|| {
-                        ProjectError::Invalid("Der Adressbereich ist belegt".to_owned())
-                    })?;
+                    .ok_or_else(|| ProjectError::Invalid("The address range is full".to_owned()))?;
                 let name = match button {
                     Some(button) => {
                         format!("{} · {} → {}", switch.name, button.name, actuator.name)
@@ -685,7 +691,7 @@ impl Project {
         let end = parse_group_address(&allocation.end)?;
         if start > end {
             return Err(ProjectError::Invalid(
-                "Der Anfang des Adressbereichs liegt nach seinem Ende".to_owned(),
+                "The address range starts after it ends".to_owned(),
             ));
         }
         Ok(start..=end)
@@ -697,7 +703,7 @@ impl Project {
             let address = parse_group_address(&group.address)?;
             if let Some(existing) = groups.insert(address, group) {
                 return Err(ProjectError::Invalid(format!(
-                    "Gruppenadresse {:?} ist doppelt vergeben ({:?} und {:?})",
+                    "Duplicate group address {:?} ({:?} and {:?})",
                     group.address, existing.id, group.id
                 )));
             }
@@ -714,7 +720,7 @@ impl HomeInventory {
         let room_ids: HashSet<&str> = self.rooms.iter().map(|room| room.id.as_str()).collect();
         if room_ids.len() != self.rooms.len() || room_ids.contains("") {
             return Err(ProjectError::Invalid(
-                "Importierte Räume brauchen eindeutige IDs".to_owned(),
+                "Imported rooms require unique IDs".to_owned(),
             ));
         }
         for binding in &self.home_assistant_bindings {
@@ -722,7 +728,7 @@ impl HomeInventory {
                 && !room_ids.contains(room_id.as_str())
             {
                 return Err(ProjectError::Invalid(format!(
-                    "Importierte HA-Zuordnung verweist auf unbekannten Raum {room_id:?}"
+                    "An imported Home Assistant binding refers to unknown room {room_id:?}"
                 )));
             }
             for target in &binding.targets {
@@ -756,7 +762,7 @@ impl HomeInventory {
         {
             if !groups.contains_key(id.as_str()) {
                 return Err(ProjectError::Invalid(format!(
-                    "Hausinventur verweist auf unbekannte Gruppenadresse {id:?}"
+                    "The home inventory refers to unknown group address {id:?}"
                 )));
             }
         }
@@ -816,7 +822,7 @@ fn validate_dpt(dpt: &str, group_id: &str) -> Result<(), ProjectError> {
             && parse_decimal(sub).is_some()
     }) {
         return Err(ProjectError::Invalid(format!(
-            "Ungültige DPT-ID {dpt:?} für Gruppenadressen-ID {group_id:?}"
+            "Invalid DPT ID {dpt:?} for group address ID {group_id:?}"
         )));
     }
     Ok(())
@@ -841,14 +847,14 @@ where
                 Ok((key, value))
             }
             _ => Err(serde::de::Error::custom(
-                "Home-Assistant-Aktionswerte und ihre Schlüssel müssen YAML-Strings sein",
+                "Home Assistant action values and keys must be YAML strings",
             )),
         })
         .collect()
 }
 
 fn unknown_planning_id(id: &str) -> ProjectError {
-    ProjectError::Invalid(format!("Unbekannter Planungspunkt {id:?}"))
+    ProjectError::Invalid(format!("Unknown planning point {id:?}"))
 }
 
 fn require_planning_kind(
@@ -859,11 +865,11 @@ fn require_planning_kind(
     let actual = kind.ok_or_else(|| unknown_planning_id(id))?;
     if actual != expected {
         let kind = match expected {
-            PlanningKind::Switch => "Schalter",
-            PlanningKind::Actuator => "Aktor",
+            PlanningKind::Switch => "a switch",
+            PlanningKind::Actuator => "an actuator",
         };
         return Err(ProjectError::Invalid(format!(
-            "Planungspunkt {id:?} ist kein {kind}"
+            "Planning point {id:?} must be {kind}"
         )));
     }
     Ok(())
@@ -941,7 +947,7 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("doppelt")
+                .contains("Duplicate")
         );
         for invalid in ["0/0/0", "32/0/1", "1/8/1", "1/0/256", "1/2048", "1/0/1/1"] {
             assert!(parse_group_address(invalid).is_err());
@@ -1055,7 +1061,7 @@ home_assistant_bindings:
             project.add_point(name, kind).unwrap();
         }
         project.add_button("schalter-küche").unwrap();
-        assert_eq!(project.planning_points[0].buttons[0].name, "Taste 2");
+        assert_eq!(project.planning_points[0].buttons[0].name, "Button 2");
         let button = project.planning_points[0].buttons[0].id.clone();
         let observed = BTreeSet::new();
         project
@@ -1105,8 +1111,23 @@ home_assistant_bindings:
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("doppelt")
+                .contains("Duplicate")
         );
+    }
+
+    #[test]
+    fn retains_legacy_button_labels_without_reusing_the_button_number() {
+        let mut project = Project::new("House").unwrap();
+        project
+            .add_point("Wall switch", PlanningKind::Switch)
+            .unwrap();
+        project.add_button("wall-switch").unwrap();
+        project.planning_points[0].buttons[0].name = "Taste 2".to_owned();
+        project.add_button("wall-switch").unwrap();
+        let buttons = &project.planning_points[0].buttons;
+        assert_eq!(buttons[0].name, "Taste 2");
+        assert_eq!(buttons[1].name, "Button 3");
+        assert_eq!(buttons[1].id, "wall-switch-taste-3");
     }
 
     #[test]
@@ -1143,7 +1164,7 @@ home_assistant_bindings:
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("verschiedene Gruppenadressen")
+                .contains("conflicting group addresses")
         );
     }
 }

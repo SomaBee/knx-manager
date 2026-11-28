@@ -38,13 +38,13 @@ impl AddressPlan {
         if expected_current & 0xff == 0 || target & 0xff == 0 || target == FACTORY_ADDRESS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Diese Operation unterstützt Teilnehmeradressen und keine Koppleradressen. 15.15.255 ist nur als bisherige Adresse zulässig.",
+                "Address programming requires a participant address. The factory address 15.15.255 is allowed as the current address only.",
             ));
         }
         if expected_current != FACTORY_ADDRESS && expected_current >> 8 != target >> 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Die bisherige und die geplante Adresse müssen auf derselben KNX-Linie liegen.",
+                "The current and target addresses must be on the same KNX line.",
             ));
         }
         Ok(Self {
@@ -63,7 +63,7 @@ impl AddressPlan {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Die Inbetriebnahme benötigt eine separate Tunneladresse auf der Ziellinie.",
+                "Commissioning requires a dedicated tunnel address on the target line.",
             ));
         }
         Ok(())
@@ -72,7 +72,7 @@ impl AddressPlan {
 
 impl fmt::Display for AddressPlan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "KNX-Seriennummer ")?;
+        write!(formatter, "KNX serial number ")?;
         for octet in self.serial {
             write!(formatter, "{octet:02X}")?;
         }
@@ -102,7 +102,7 @@ pub(crate) async fn program_address(
     if !confirmed_free {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Die Verfügbarkeit der Zieladresse auf dem direkt angeschlossenen TP-Segment muss bestätigt sein.",
+            "Confirm that the target address is free on the directly attached TP segment.",
         ));
     }
     plan.validate_tunnel(tunnel_address)?;
@@ -126,7 +126,7 @@ fn lock_gateway(gateway: SocketAddr) -> io::Result<File> {
     if !ip.is_ipv4() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Für diese Operation ist ein IPv4-Gateway erforderlich.",
+            "This operation requires an IPv4 gateway.",
         ));
     }
     let name = format!("knx-manager-program-{ip}-{}.lock", gateway.port());
@@ -139,7 +139,7 @@ fn lock_gateway(gateway: SocketAddr) -> io::Result<File> {
     lock.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::WouldBlock,
-            "Über dieses Gateway läuft bereits eine Adressprogrammierung.",
+            "Address programming is already running on this gateway.",
         ),
         TryLockError::Error(error) => error,
     })?;
@@ -172,7 +172,7 @@ async fn program_over(
     let current = current.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "Das Gerät hat auf die KNX-Seriennummernabfrage nicht geantwortet.",
+            "The device did not respond to the KNX serial number query.",
         )
     })?;
     if current == plan.target {
@@ -182,7 +182,7 @@ async fn program_over(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Die Seriennummer antwortet unter {}, erwartet war {}.",
+                "The serial number responded at {}. The expected address was {}.",
                 format_address(current),
                 format_address(plan.expected_current)
             ),
@@ -213,10 +213,10 @@ async fn program_over(
 
     let evidence = match last_address {
         Some(address) => format!(
-            "Die Seriennummer antwortete unter {}.",
+            "The serial number responded at {}.",
             format_address(address)
         ),
-        None => "Die Seriennummer hat nach der Schreibanforderung nicht geantwortet.".to_owned(),
+        None => "The serial number did not respond after the write request.".to_owned(),
     };
     Err(uncertain_write(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -227,9 +227,7 @@ async fn program_over(
 fn uncertain_write(error: io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
-        format!(
-            "Schreibanforderung gesendet oder teilweise übertragen. Das Ergebnis ist nicht verifiziert. {error}"
-        ),
+        format!("The write request may have reached the device. The result is unverified. {error}"),
     )
 }
 
@@ -267,7 +265,7 @@ async fn read_serial_address(
             if result.is_some_and(|previous| previous != frame.source) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Mehrere Adressen antworten für dieselbe KNX-Seriennummer.",
+                    "Multiple addresses responded for the same KNX serial number.",
                 ));
             }
             result = Some(frame.source);
@@ -305,7 +303,7 @@ async fn check_for_occupant(
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!(
-                    "Die Zieladresse {} ist auf dem Bus aktiv.",
+                    "The target address {} is active on the bus.",
                     format_address(target)
                 ),
             ));
@@ -315,7 +313,7 @@ async fn check_for_occupant(
     if !saw_negative_confirmation {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Die Adressprüfung hat keine KNX-Linkbestätigung erhalten.",
+            "The address check received no KNX link confirmation.",
         ));
     }
     Ok(())
@@ -387,7 +385,7 @@ fn parse_serial(input: &str) -> io::Result<[u8; 6]> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Die KNX-Seriennummer muss aus sechs Hexadezimalbytes bestehen.",
+            "The KNX serial number must contain six hexadecimal bytes.",
         )
     };
     if digits.len() != 12 {
@@ -554,7 +552,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("nicht verifiziert")
+                .contains("unverified")
         );
         assert_eq!(
             bus.outbound,

@@ -25,13 +25,13 @@ impl Connection {
     pub fn new(gateway: SocketAddr, address: &str) -> Result<Self> {
         ensure!(
             gateway.is_ipv4(),
-            "Das KNX-Gateway braucht eine IPv4-Adresse."
+            "The KNX gateway requires an IPv4 address."
         );
-        ensure!(gateway.port() != 0, "Der Port des KNX-Gateways fehlt.");
+        ensure!(gateway.port() != 0, "The KNX gateway port is missing.");
         let individual_address = parse_individual_address(address)?;
         ensure!(
             individual_address & 255 != 0,
-            "Die Tunneladresse braucht eine Teilnehmernummer von 1 bis 255."
+            "The tunnel address requires a device number between 1 and 255."
         );
         Ok(Self {
             gateway,
@@ -55,7 +55,7 @@ pub fn parse_individual_address(address: &str) -> Result<u16> {
             && fields
                 .iter()
                 .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())),
-        "Die Individualadresse muss die Form Bereich.Linie.Teilnehmer haben."
+        "The individual address must use the form area.line.device."
     );
     let (area, line, device) = (
         fields[0].parse::<u8>()?,
@@ -64,7 +64,7 @@ pub fn parse_individual_address(address: &str) -> Result<u16> {
     );
     ensure!(
         area <= 15 && line <= 15,
-        "Bereich und Linie müssen zwischen 0 und 15 liegen."
+        "Area and line must be between 0 and 15."
     );
     Ok((u16::from(area) << 12) | (u16::from(line) << 8) | u16::from(device))
 }
@@ -101,17 +101,17 @@ impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Offline => write!(f, "Offline"),
-            Self::Connecting => write!(f, "KNX-Tunnel wird geöffnet."),
+            Self::Connecting => write!(f, "Opening KNX tunnel."),
             Self::Connected {
                 channel_id,
                 individual_address,
             } => {
                 write!(
                     f,
-                    "Verbunden · Tunnel {individual_address} · Kanal {channel_id}"
+                    "Connected · Tunnel {individual_address} · Channel {channel_id}"
                 )
             }
-            Self::Disconnected { error } => write!(f, "KNX-Tunnel getrennt · {error}"),
+            Self::Disconnected { error } => write!(f, "KNX tunnel disconnected · {error}"),
             Self::Telegram {
                 timestamp_unix_ms,
                 group_name,
@@ -122,7 +122,7 @@ impl fmt::Display for Event {
                 let service = telegram
                     .service
                     .or(telegram.message_type)
-                    .unwrap_or("Unbekannt");
+                    .unwrap_or("Unknown");
                 write!(
                     f,
                     "{timestamp_unix_ms}  {source} → {destination}  {service}"

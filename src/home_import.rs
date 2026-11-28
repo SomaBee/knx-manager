@@ -175,13 +175,13 @@ pub fn import_home(
         .unwrap_or_default();
     let rooms = imported_rooms(&registry, &mut report.warnings);
     let source = fs::read_to_string(ha_yaml)
-        .with_context(|| format!("HA-KNX-YAML {} lesen", ha_yaml.display()))?;
-    let yaml: Value = serde_yaml_ng::from_str(&source).context("HA-KNX-YAML einlesen")?;
+        .with_context(|| format!("Read Home Assistant KNX YAML {}", ha_yaml.display()))?;
+    let yaml: Value = serde_yaml_ng::from_str(&source).context("Parse Home Assistant KNX YAML")?;
     let config = yaml
         .get("knx")
         .unwrap_or(&yaml)
         .as_mapping()
-        .context("HA-KNX-YAML braucht eine Zuordnung von Plattformen")?;
+        .context("Home Assistant KNX YAML must map platform names to configurations")?;
     let (bindings, matched_entities) = import_bindings(
         config,
         &registry,
@@ -220,7 +220,7 @@ pub fn import_home(
             .into_iter()
             .next()
             .map(|(_, name)| name)
-            .unwrap_or_else(|| format!("Gruppenadresse {address}"));
+            .unwrap_or_else(|| format!("Group address {address}"));
         project.group_addresses.push(GroupAddress {
             id,
             address,
@@ -247,9 +247,9 @@ pub fn import_home(
 }
 
 fn read_registry(path: &Path) -> Result<Registry> {
-    let file =
-        File::open(path).with_context(|| format!("HA-Raumregister {} lesen", path.display()))?;
-    serde_json::from_reader(BufReader::new(file)).context("HA-Raumregister einlesen")
+    let file = File::open(path)
+        .with_context(|| format!("Read Home Assistant area registry {}", path.display()))?;
+    serde_json::from_reader(BufReader::new(file)).context("Parse Home Assistant area registry")
 }
 
 fn import_ha_context(
@@ -259,14 +259,14 @@ fn import_ha_context(
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let file = File::open(path)
-        .with_context(|| format!("HA-KNX-Projektkontext {} lesen", path.display()))?;
-    let context: HaContext =
-        serde_json::from_reader(BufReader::new(file)).context("HA-KNX-Projektkontext einlesen")?;
+        .with_context(|| format!("Read Home Assistant KNX project context {}", path.display()))?;
+    let context: HaContext = serde_json::from_reader(BufReader::new(file))
+        .context("Parse Home Assistant KNX project context")?;
     let mut devices = BTreeMap::new();
     for mut device in context.devices {
         let Some(address) = parse_individual_address(&device.individual_address) else {
             warnings.push(
-                "Gerät mit ungültiger Individualadresse im HA-KNX-Kontext ausgelassen".to_owned(),
+                "Skipped a device with an invalid individual address in the Home Assistant KNX context".to_owned(),
             );
             continue;
         };
@@ -277,7 +277,7 @@ fn import_ha_context(
                 entry.insert(device);
             }
             std::collections::btree_map::Entry::Occupied(_) => warnings.push(format!(
-                "HA-KNX-Kontext enthält mehrere Geräte für {}",
+                "Home Assistant KNX context contains multiple devices for {}",
                 device.individual_address
             )),
         }
@@ -291,12 +291,14 @@ fn import_ha_context(
         if let (Some(raw), Some(address)) = (group.raw_address, parsed)
             && raw != address
         {
-            warnings
-                .push("HA-KNX-Kontext enthält widersprüchliche Gruppenadressenfelder".to_owned());
+            warnings.push(
+                "Home Assistant KNX context contains conflicting group address fields".to_owned(),
+            );
             continue;
         }
         let Some(address) = parsed.or(group.raw_address).filter(|address| *address != 0) else {
-            warnings.push("HA-KNX-Kontext enthält eine ungültige Gruppenadresse".to_owned());
+            warnings
+                .push("Home Assistant KNX context contains an invalid group address".to_owned());
             continue;
         };
         let group_evidence = evidence.entry(address).or_default();
@@ -422,7 +424,7 @@ fn reconcile_dpt(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        warnings.push(format!("Widersprüchliche DPT-Angaben für {address} (HA-YAML: {configured}; HA-KNX-Katalog: {registered})"));
+        warnings.push(format!("Conflicting DPT declarations for {address} (Home Assistant YAML {configured}, KNX catalog {registered})"));
         None
     } else {
         full.into_iter().next()
@@ -448,9 +450,12 @@ fn imported_rooms(registry: &Registry, warnings: &mut Vec<String>) -> Vec<Import
     let mut rooms = BTreeMap::new();
     for area in &registry.areas {
         if area.id.trim().is_empty() || area.name.trim().is_empty() {
-            warnings.push("HA-Raum ohne ID oder Namen ausgelassen".to_owned());
+            warnings.push("Skipped a Home Assistant area with no ID or name".to_owned());
         } else if rooms.insert(area.id.clone(), area.name.clone()).is_some() {
-            warnings.push(format!("HA-Raum-ID {:?} mehrfach im Register", area.id));
+            warnings.push(format!(
+                "Duplicate Home Assistant area ID {:?} in the registry",
+                area.id
+            ));
         }
     }
     rooms
@@ -471,28 +476,32 @@ fn import_bindings(
     let mut matched = BTreeSet::new();
     for (key, entries) in config {
         let Some(platform) = key.as_str() else {
-            warnings.push("HA-KNX-Abschnitt ohne Textschlüssel ausgelassen".to_owned());
+            warnings.push("Skipped a Home Assistant KNX section with a non-text key".to_owned());
             continue;
         };
         if !HA_PLATFORMS.contains(&platform) {
             warnings.push(format!(
-                "HA-KNX-Abschnitt {platform:?} wird nicht importiert"
+                "Skipped unsupported Home Assistant KNX section {platform:?}"
             ));
             continue;
         }
         let Some(entries) = entries.as_sequence() else {
-            warnings.push(format!("HA-KNX-Abschnitt {platform:?} ist keine Liste"));
+            warnings.push(format!(
+                "Home Assistant KNX section {platform:?} must be a list"
+            ));
             continue;
         };
         for (index, entry) in entries.iter().enumerate() {
             let yaml_item = index + 1;
             let Some(entry) = entry.as_mapping() else {
-                warnings.push(format!("HA-KNX {platform} #{yaml_item} ist kein Eintrag"));
+                warnings.push(format!(
+                    "Home Assistant KNX {platform} entry #{yaml_item} must be a mapping"
+                ));
                 continue;
             };
             let name = scalar_text(entry.get("name"));
             let explicit_id = scalar_text(entry.get("entity_id"));
-            let provenance = format!("HA-KNX {platform} #{yaml_item}");
+            let provenance = format!("Home Assistant KNX {platform} entry #{yaml_item}");
             let (entity, entity_match) = match_entity(
                 registry,
                 platform,
@@ -508,7 +517,7 @@ fn import_bindings(
                 Some(area) if room_ids.contains(area) => Some((area, HaRoomMatch::EntityArea)),
                 Some(area) => {
                     warnings.push(format!(
-                        "{provenance} hat eine unbekannte HA-Raum-ID {area:?}"
+                        "{provenance} points to an unknown Home Assistant area ID {area:?}"
                     ));
                     None
                 }
@@ -538,9 +547,7 @@ fn import_bindings(
             ];
             let targets = import_targets(platform, entry, &labels, &provenance, groups, warnings);
             if targets.is_empty() {
-                warnings.push(format!(
-                    "{provenance} enthält keine importierbare Gruppenadresse"
-                ));
+                warnings.push(format!("{provenance} contains no importable group address"));
             }
             let (room_id, room_match) = match room {
                 Some((id, provenance)) => (Some(id.to_owned()), Some(provenance)),
@@ -587,7 +594,7 @@ fn match_entity<'a>(
         let first = candidates.next();
         if candidates.next().is_some() {
             warnings.push(format!(
-                "{provenance} hat eine mehrfach vorhandene HA-Entitäts-ID"
+                "{provenance} has a duplicate Home Assistant entity ID"
             ));
             return (None, Some(HaEntityMatch::ConfiguredEntityId));
         }
@@ -607,7 +614,7 @@ fn match_entity<'a>(
     let first = candidates.next();
     if candidates.next().is_some() {
         warnings.push(format!(
-            "{provenance} hat mehrere exakte KNX-Namenszuordnungen im HA-Register"
+            "{provenance} matches multiple KNX names in the Home Assistant registry"
         ));
         return (None, None);
     }
@@ -625,28 +632,24 @@ fn import_targets(
     let mut targets = Vec::new();
     for (key, value) in entry {
         let Some(field) = key.as_str() else {
-            warnings.push(format!(
-                "{provenance} enthält einen Schlüssel ohne Textnamen"
-            ));
+            warnings.push(format!("{provenance} has a non-text key"));
             continue;
         };
         if field != "address" && !field.ends_with("_address") {
             if !["name", "entity_id"].contains(&field) && !HA_SETTINGS.contains(&field) {
-                warnings.push(format!(
-                    "{provenance}, Feld {field:?} wurde nicht übernommen"
-                ));
+                warnings.push(format!("{provenance} field {field:?} was skipped"));
             } else if matches!(
                 value,
                 Value::Tagged(_) | Value::Mapping(_) | Value::Sequence(_)
             ) {
-                warnings.push(format!("{provenance}, dynamisches oder strukturiertes Feld {field:?} wurde nicht übernommen"));
+                warnings.push(format!("{provenance} field {field:?} was skipped because its value is dynamic or structured"));
             }
             continue;
         }
         let (role, dpt) = address_profile(platform, field, entry);
         if role == HaAddressRole::Unclassified {
             warnings.push(format!(
-                "{provenance}, Feld {field:?} hat keine bestätigte Adressrolle"
+                "{provenance} field {field:?} has no confirmed address role"
             ));
         }
         let values = value
@@ -663,7 +666,7 @@ fn import_targets(
                 .and_then(|address| parse_group_address(address).ok())
             else {
                 warnings.push(format!(
-                    "{provenance}, Feld {field:?} enthält eine nicht unterstützte Gruppenadresse"
+                    "{provenance} field {field:?} contains an unsupported group address"
                 ));
                 continue;
             };
@@ -780,17 +783,17 @@ fn import_observations(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ObservedDevice>> {
     let file =
-        File::open(path).with_context(|| format!("Telegrammaufnahme {} öffnen", path.display()))?;
+        File::open(path).with_context(|| format!("Open telegram capture {}", path.display()))?;
     let mut devices: BTreeMap<u16, DeviceEvidence> = BTreeMap::new();
     for (line_number, line) in BufReader::new(file).lines().enumerate() {
         let line =
-            line.with_context(|| format!("Telegrammaufnahme Zeile {} lesen", line_number + 1))?;
+            line.with_context(|| format!("Read telegram capture line {}", line_number + 1))?;
         if line.trim().is_empty() {
             continue;
         }
         let Ok(event) = serde_json::from_str::<EventRecord>(&line) else {
             warnings.push(format!(
-                "Telegrammaufnahme Zeile {} ist ungültig",
+                "Telegram capture line {} is invalid",
                 line_number + 1
             ));
             continue;
@@ -800,7 +803,7 @@ fn import_observations(
         }
         let Some(telegram) = event.telegram else {
             warnings.push(format!(
-                "Telegrammaufnahme Zeile {} enthält keinen Telegrammrahmen",
+                "Telegram capture line {} has no telegram frame",
                 line_number + 1
             ));
             continue;
@@ -821,7 +824,7 @@ fn import_observations(
             match (telegram.destination_raw, address) {
                 (Some(raw), Some(address)) if raw != address => {
                     warnings.push(format!(
-                        "Telegrammaufnahme Zeile {} hat widersprüchliche Zieladressen",
+                        "Telegram capture line {} has conflicting destination addresses",
                         line_number + 1
                     ));
                     None
