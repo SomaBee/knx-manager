@@ -42,6 +42,22 @@ pub(crate) struct NewLink {
     pub(crate) group_address: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Replacement {
+    pub(crate) asap: u8,
+    pub(crate) old_group_address: u16,
+    pub(crate) new_group_address: u16,
+}
+
+impl Replacement {
+    fn new_link(self) -> NewLink {
+        NewLink {
+            asap: self.asap,
+            group_address: self.new_group_address,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NewLinksPlan {
     pub(crate) new_links: Vec<NewLink>,
@@ -134,6 +150,44 @@ pub(crate) fn plan_new_links(
     links: &[NewLink],
     unavailable_groups: &BTreeSet<u16>,
 ) -> Result<NewLinksPlan, TableError> {
+    plan_new_links_with_reuse(
+        baseline,
+        expected_individual_address,
+        links,
+        unavailable_groups,
+        &[],
+    )
+}
+
+/// Also accepts specific links to observed groups when the caller has already
+/// verified the new object's role and the existing group's purpose.
+pub(crate) fn plan_new_links_with_reuse(
+    baseline: &DecodedTables,
+    expected_individual_address: u16,
+    links: &[NewLink],
+    unavailable_groups: &BTreeSet<u16>,
+    allowed_existing: &[NewLink],
+) -> Result<NewLinksPlan, TableError> {
+    plan_new_links_with_replacement(
+        baseline,
+        expected_individual_address,
+        links,
+        unavailable_groups,
+        allowed_existing,
+        None,
+    )
+}
+
+/// Accepts a single replacement authorized by the caller's application profile.
+/// The original address stays in the address table and all other links retain their order.
+pub(crate) fn plan_new_links_with_replacement(
+    baseline: &DecodedTables,
+    expected_individual_address: u16,
+    links: &[NewLink],
+    unavailable_groups: &BTreeSet<u16>,
+    allowed_existing: &[NewLink],
+    replacement: Option<Replacement>,
+) -> Result<NewLinksPlan, TableError> {
     if baseline.individual_address != expected_individual_address {
         return Err(TableError(format!(
             "address table belongs to individual address 0x{:04x}, expected 0x{expected_individual_address:04x}",
@@ -143,7 +197,12 @@ pub(crate) fn plan_new_links(
     if links.is_empty() {
         return Err(TableError("no new associations were requested".into()));
     }
-    if links.len() > MAX_ASSOCIATIONS.saturating_sub(baseline.associations.len()) {
+    if let Some(replacement) = replacement {
+        validate_replacement(baseline, links, allowed_existing, replacement)?;
+    }
+    if links.len() - usize::from(replacement.is_some())
+        > MAX_ASSOCIATIONS.saturating_sub(baseline.associations.len())
+    {
         return Err(TableError(
             "new associations would exceed table capacity".into(),
         ));
@@ -161,17 +220,19 @@ pub(crate) fn plan_new_links(
     let occupied_objects: BTreeSet<u8> = baseline.associations.iter().map(|row| row.asap).collect();
     let mut new_objects = BTreeSet::new();
     let mut new_groups = BTreeSet::new();
-    for &NewLink {
-        asap,
-        group_address,
-    } in links
-    {
+    for &link in links {
+        let NewLink {
+            asap,
+            group_address,
+        } = link;
         if !new_objects.insert(asap) {
             return Err(TableError(format!(
                 "more than one new association requested for ASAP {asap}"
             )));
         }
-        if occupied_objects.contains(&asap) {
+        if occupied_objects.contains(&asap)
+            && !replacement.is_some_and(|replacement| replacement.new_link() == link)
+        {
             return Err(TableError(format!(
                 "ASAP {asap} already has an observed association"
             )));
@@ -181,12 +242,19 @@ pub(crate) fn plan_new_links(
                 "group address zero is reserved for broadcast".into(),
             ));
         }
-        if baseline
+        let group_is_observed = baseline
             .group_addresses
             .binary_search(&group_address)
-            .is_ok()
-            || unavailable_groups.contains(&group_address)
-        {
+            .is_ok();
+        if allowed_existing.contains(&link) {
+            if !group_is_observed {
+                return Err(TableError(format!(
+                    "requested reuse for ASAP {asap} refers to group address 0x{group_address:04x}, which was not observed on the device"
+                )));
+            }
+            continue;
+        }
+        if group_is_observed || unavailable_groups.contains(&group_address) {
             return Err(TableError(format!(
                 "group address 0x{group_address:04x} is already used or reserved"
             )));
@@ -204,9 +272,17 @@ pub(crate) fn plan_new_links(
     group_addresses.sort_unstable();
     let original_links = baseline.associations.iter().map(|row| NewLink {
         asap: row.asap,
-        group_address: row.group_address,
+        group_address: replacement
+            .filter(|replacement| replacement.asap == row.asap)
+            .map_or(row.group_address, |replacement| {
+                replacement.new_group_address
+            }),
     });
-    let mut ordered_links: Vec<_> = original_links.chain(links.iter().copied()).collect();
+    let additions = links
+        .iter()
+        .copied()
+        .filter(|&link| !replacement.is_some_and(|replacement| replacement.new_link() == link));
+    let mut ordered_links: Vec<_> = original_links.chain(additions).collect();
     // The product defaults group rows by ASAP. A stable sort retains the
     // observed first association and order within every existing group.
     ordered_links.sort_by_key(|link| link.asap);
@@ -246,6 +322,33 @@ pub(crate) fn plan_new_links(
             associations,
         },
     })
+}
+
+fn validate_replacement(
+    baseline: &DecodedTables,
+    links: &[NewLink],
+    allowed_existing: &[NewLink],
+    replacement: Replacement,
+) -> Result<(), TableError> {
+    let desired = replacement.new_link();
+    if !links.contains(&desired) || allowed_existing.contains(&desired) {
+        return Err(TableError(
+            "replacement must match a requested link to a fresh group address".into(),
+        ));
+    }
+    let mut observed = baseline
+        .associations
+        .iter()
+        .filter(|row| row.asap == replacement.asap);
+    if observed.next().map(|row| row.group_address) != Some(replacement.old_group_address)
+        || observed.next().is_some()
+    {
+        return Err(TableError(format!(
+            "ASAP {} must have exactly one observed association to group address 0x{:04x} before replacement",
+            replacement.asap, replacement.old_group_address
+        )));
+    }
+    Ok(())
 }
 
 fn entries<'a>(name: &str, table: &'a [u8], capacity: usize) -> Result<&'a [u8], TableError> {
@@ -443,6 +546,195 @@ mod tests {
         assert!(plan_new_links(&baseline, 0x1132, &[new_link, new_link], &reserved).is_err());
         assert!(plan_new_links(&baseline, 0x1132, &[], &reserved).is_err());
         assert!(plan_new_links(&baseline, 0x1133, &[new_link], &reserved).is_err());
+    }
+
+    #[test]
+    fn approved_reuse_keeps_address_entries_and_existing_association_order() {
+        let baseline = snapshot();
+        let led = NewLink {
+            asap: 98,
+            group_address: 0x0240,
+        };
+        let reserved = BTreeSet::from([led.group_address]);
+        let plan = plan_new_links_with_reuse(&baseline, 0x1132, &[led], &reserved, &[led]).unwrap();
+
+        assert_eq!(
+            plan.projected_tables.group_addresses,
+            baseline.group_addresses
+        );
+        assert_eq!(
+            plan.projected_tables.associations[..baseline.associations.len()],
+            baseline.associations
+        );
+        assert_eq!(
+            plan.projected_tables.associations.last(),
+            Some(&Association {
+                tsap: 1,
+                asap: 98,
+                group_address: 0x0240,
+            })
+        );
+        assert!(plan_new_links(&baseline, 0x1132, &[led], &reserved).is_err());
+    }
+
+    #[test]
+    fn reuse_requires_an_exact_pair_an_observed_group_and_a_free_object() {
+        let baseline = snapshot();
+        let led = NewLink {
+            asap: 98,
+            group_address: 0x0240,
+        };
+        let requested_other_led = NewLink { asap: 99, ..led };
+        let requested_other_group = NewLink {
+            group_address: 0x0245,
+            ..led
+        };
+        for link in [requested_other_led, requested_other_group] {
+            assert!(
+                plan_new_links_with_reuse(&baseline, 0x1132, &[link], &BTreeSet::new(), &[led])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already used or reserved")
+            );
+        }
+
+        let requested_missing_group = NewLink {
+            group_address: 0x0243,
+            ..led
+        };
+        let occupied = NewLink { asap: 8, ..led };
+        for (link, message) in [
+            (requested_missing_group, "which was not observed"),
+            (occupied, "already has an observed association"),
+        ] {
+            assert!(
+                plan_new_links_with_reuse(&baseline, 0x1132, &[link], &BTreeSet::new(), &[link])
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+        }
+    }
+
+    #[test]
+    fn replaces_only_the_matching_association_and_keeps_the_old_address() {
+        let baseline = decode(
+            &[3, 0x11, 0x32, 0x02, 0x40, 0x02, 0x45],
+            &[5, 2, 8, 1, 8, 1, 34, 1, 54, 2, 60],
+        )
+        .unwrap();
+        let replacement = Replacement {
+            asap: 54,
+            old_group_address: 0x0240,
+            new_group_address: 0x023f,
+        };
+        let plan = plan_new_links_with_replacement(
+            &baseline,
+            0x1132,
+            &[replacement.new_link()],
+            &BTreeSet::from([replacement.old_group_address]),
+            &[],
+            Some(replacement),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.projected_tables.group_addresses,
+            [0x023f, 0x0240, 0x0245]
+        );
+        let projected: Vec<_> = plan
+            .projected_tables
+            .associations
+            .iter()
+            .map(|row| (row.tsap, row.asap, row.group_address))
+            .collect();
+        assert_eq!(
+            projected,
+            [
+                (3, 8, 0x0245),
+                (2, 8, 0x0240),
+                (2, 34, 0x0240),
+                (1, 54, 0x023f),
+                (3, 60, 0x0245),
+            ]
+        );
+        assert!(
+            plan_new_links(
+                &baseline,
+                0x1132,
+                &[replacement.new_link()],
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn replacement_rejects_ambiguous_old_missing_request_and_nonfresh_destination() {
+        let baseline = snapshot();
+        let replacement = Replacement {
+            asap: 34,
+            old_group_address: 0x0240,
+            new_group_address: 0x0243,
+        };
+        let requested = replacement.new_link();
+        for invalid in [
+            Replacement {
+                asap: 8,
+                ..replacement
+            },
+            Replacement {
+                asap: 55,
+                ..replacement
+            },
+            Replacement {
+                old_group_address: 0x0245,
+                ..replacement
+            },
+            Replacement {
+                new_group_address: 0x0245,
+                ..replacement
+            },
+        ] {
+            assert!(
+                plan_new_links_with_replacement(
+                    &baseline,
+                    0x1132,
+                    &[invalid.new_link()],
+                    &BTreeSet::new(),
+                    &[],
+                    Some(invalid)
+                )
+                .is_err()
+            );
+        }
+        for (links, reserved, allowed) in [
+            (
+                vec![NewLink {
+                    asap: 55,
+                    ..requested
+                }],
+                BTreeSet::new(),
+                vec![],
+            ),
+            (
+                vec![requested],
+                BTreeSet::from([requested.group_address]),
+                vec![],
+            ),
+            (vec![requested], BTreeSet::new(), vec![requested]),
+        ] {
+            assert!(
+                plan_new_links_with_replacement(
+                    &baseline,
+                    0x1132,
+                    &links,
+                    &reserved,
+                    &allowed,
+                    Some(replacement)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

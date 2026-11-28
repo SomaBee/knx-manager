@@ -24,6 +24,8 @@ const MEMORY_WRITE: [u8; 2] = [0x02, 0x80];
 const PROPERTY_READ: [u8; 2] = [0x03, 0xd5];
 const PROPERTY_WRITE: [u8; 2] = [0x03, 0xd7];
 const BASIC_RESTART: [u8; 2] = [0x03, 0x80];
+const PID_DEVICE_CONTROL: u8 = 14;
+const DEVICE_CONTROL_VERIFY_MODE: u8 = 0x04;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const READ_BUDGET: Duration = Duration::from_secs(25);
 const MAX_MEMORY_SPAN: usize = 4096;
@@ -148,6 +150,7 @@ pub(crate) struct System7Session {
     peer_disconnected: bool,
     ready: bool,
     authorized: bool,
+    verify_memory_writes: bool,
     optional_memory_echo: Option<(u16, Vec<u8>)>,
 }
 
@@ -191,6 +194,7 @@ impl System7Session {
             peer_disconnected: false,
             ready: false,
             authorized: false,
+            verify_memory_writes: false,
             optional_memory_echo: None,
         };
         let result = async {
@@ -278,11 +282,21 @@ impl System7Session {
     /// Sends a memory write once per chunk and verifies it with independent reads.
     pub(crate) async fn write_memory(&mut self, address: u16, bytes: &[u8]) -> io::Result<()> {
         self.require_authorized()?;
+        if self.verify_memory_writes {
+            return Err(bad_input(
+                "Use a verified write while System 7 verify mode is active",
+            ));
+        }
         check_memory_span(address, bytes.len())?;
         for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
             let start = address + (index * CHUNK_SIZE) as u16;
             self.optional_memory_echo = Some((start, chunk.to_vec()));
-            self.request(Query::WriteMemory(start, chunk)).await?;
+            self.request(Query::WriteMemory {
+                address: start,
+                bytes: chunk,
+                verify: false,
+            })
+            .await?;
             // A write can generate an optional same-address A_Memory_Response.
             // Distinct read coordinates prevent that echo passing as readback.
             let matches = if chunk.len() == 1 {
@@ -303,6 +317,51 @@ impl System7Session {
                     "System 7 memory write readback differs at 0x{start:04x}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Enables the device's write echo for this transport connection. The device clears it on disconnect.
+    pub(crate) async fn enable_memory_write_verification(&mut self) -> io::Result<()> {
+        self.require_authorized()?;
+        if self.verify_memory_writes {
+            return Ok(());
+        }
+        let current = self.read_property(0, PID_DEVICE_CONTROL, 1, 1, 1).await?[0];
+        let desired = current | DEVICE_CONTROL_VERIFY_MODE;
+        if current != desired {
+            let response = self
+                .write_property(0, PID_DEVICE_CONTROL, 1, 1, &[desired], 1)
+                .await?;
+            if response != [desired] {
+                self.ready = false;
+                return Err(invalid(
+                    "System 7 device did not confirm memory write verify mode",
+                ));
+            }
+        }
+        self.verify_memory_writes = true;
+        Ok(())
+    }
+
+    /// Sends each chunk once and requires the response to identify the written bytes exactly.
+    pub(crate) async fn write_memory_verified(
+        &mut self,
+        address: u16,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.require_authorized()?;
+        if !self.verify_memory_writes {
+            return Err(bad_input("System 7 memory write verify mode is inactive"));
+        }
+        check_memory_span(address, bytes.len())?;
+        for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            self.request(Query::WriteMemory {
+                address: address + (index * CHUNK_SIZE) as u16,
+                bytes: chunk,
+                verify: true,
+            })
+            .await?;
         }
         Ok(())
     }
@@ -448,7 +507,7 @@ impl System7Session {
 
     async fn wait_for_response(&mut self, request: &[u8], query: Query<'_>) -> io::Result<Vec<u8>> {
         let mut acknowledged = false;
-        let mut answer = matches!(query, Query::WriteMemory(..)).then(Vec::new);
+        let mut answer = matches!(query, Query::WriteMemory { verify: false, .. }).then(Vec::new);
         loop {
             let raw = self.tunnel.receive_cemi().await?;
             if let Some(frame) = individual_frame(&raw, 0x2e, self.source, self.target)? {
@@ -599,7 +658,11 @@ impl Property {
 enum Query<'a> {
     Authorize,
     Memory(u16, u8),
-    WriteMemory(u16, &'a [u8]),
+    WriteMemory {
+        address: u16,
+        bytes: &'a [u8],
+        verify: bool,
+    },
     Property(Property, Option<&'a [u8]>),
 }
 
@@ -608,7 +671,16 @@ impl Query<'_> {
         match self {
             Self::Authorize => "free-access authorization".to_owned(),
             Self::Memory(address, _) => format!("memory read at 0x{address:04x}"),
-            Self::WriteMemory(address, _) => format!("memory write at 0x{address:04x}"),
+            Self::WriteMemory {
+                address, verify, ..
+            } => {
+                let kind = if verify {
+                    "verified memory write"
+                } else {
+                    "memory write"
+                };
+                format!("{kind} at 0x{address:04x}")
+            }
             Self::Property(property, write) => {
                 let operation = if write.is_some() { "write" } else { "read" };
                 format!(
@@ -626,15 +698,15 @@ impl Query<'_> {
                 let [high, low] = address.to_be_bytes();
                 vec![MEMORY_READ[0], MEMORY_READ[1] | count, high, low]
             }
-            Self::WriteMemory(address, data) => {
+            Self::WriteMemory { address, bytes, .. } => {
                 let [high, low] = address.to_be_bytes();
                 let mut request = vec![
                     MEMORY_WRITE[0],
-                    MEMORY_WRITE[1] | data.len() as u8,
+                    MEMORY_WRITE[1] | bytes.len() as u8,
                     high,
                     low,
                 ];
-                request.extend_from_slice(data);
+                request.extend_from_slice(bytes);
                 request
             }
             Self::Property(property, data) => {
@@ -673,26 +745,48 @@ impl Query<'_> {
                 property.response(data, written)
             }
             Self::Memory(address, count) if first & 3 == 2 && second & 0xc0 == 0x40 => {
-                let [high, low, value @ ..] = data else {
-                    return Err(invalid("Truncated System 7 memory response"));
-                };
-                if [*high, *low] != address.to_be_bytes() {
-                    return Ok(None);
+                Ok(memory_response(data, second & 0x3f, address, count)?.map(<[u8]>::to_vec))
+            }
+            Self::WriteMemory {
+                address,
+                bytes,
+                verify: true,
+            } if first & 3 == 2 && second & 0xc0 == 0x40 => {
+                let response = memory_response(data, second & 0x3f, address, bytes.len() as u8)?;
+                match response {
+                    Some(value) if value == bytes => Ok(Some(Vec::new())),
+                    Some(_) => Err(invalid(&format!(
+                        "System 7 memory write verification differs at 0x{address:04x}"
+                    ))),
+                    None => Ok(None),
                 }
-                let returned_count = second & 0x3f;
-                if returned_count == 0 && value.is_empty() {
-                    return Err(denied("The device declined the System 7 table read"));
-                }
-                if returned_count != count || value.len() != usize::from(count) {
-                    return Err(invalid(
-                        "System 7 memory response length differs from the requested size",
-                    ));
-                }
-                Ok(Some(value.to_vec()))
             }
             _ => Ok(None),
         }
     }
+}
+
+fn memory_response(
+    data: &[u8],
+    returned_count: u8,
+    address: u16,
+    count: u8,
+) -> io::Result<Option<&[u8]>> {
+    let [high, low, value @ ..] = data else {
+        return Err(invalid("Truncated System 7 memory response"));
+    };
+    if [*high, *low] != address.to_be_bytes() {
+        return Ok(None);
+    }
+    if returned_count == 0 && value.is_empty() {
+        return Err(denied("The device declined the System 7 memory request"));
+    }
+    if returned_count != count || value.len() != usize::from(count) {
+        return Err(invalid(
+            "System 7 memory response length differs from the requested size",
+        ));
+    }
+    Ok(Some(value))
 }
 
 fn check_memory_span(address: u16, length: usize) -> io::Result<()> {
@@ -923,6 +1017,37 @@ mod tests {
         expect_request(stream, &[0xc2]).await;
     }
 
+    async fn verify_mode(stream: &mut TcpStream, flags: u8) -> u8 {
+        expect_request(stream, &[0x47, 0xd5, 0, PID_DEVICE_CONTROL, 0x10, 1]).await;
+        indication(stream, DEVICE, &[0xc6]).await;
+        indication(
+            stream,
+            DEVICE,
+            &[0x47, 0xd6, 0, PID_DEVICE_CONTROL, 0x10, 1, flags],
+        )
+        .await;
+        expect_request(stream, &[0xc6]).await;
+        let with_verify = flags | DEVICE_CONTROL_VERIFY_MODE;
+        if with_verify == flags {
+            return 2;
+        }
+
+        expect_request(
+            stream,
+            &[0x4b, 0xd7, 0, PID_DEVICE_CONTROL, 0x10, 1, with_verify],
+        )
+        .await;
+        indication(stream, DEVICE, &[0xca]).await;
+        indication(
+            stream,
+            DEVICE,
+            &[0x4b, 0xd6, 0, PID_DEVICE_CONTROL, 0x10, 1, with_verify],
+        )
+        .await;
+        expect_request(stream, &[0xca]).await;
+        3
+    }
+
     #[tokio::test]
     async fn reads_a_bounded_hardware_property_without_weakening_exact_reads() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1073,6 +1198,126 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_mode_preserves_flags_and_requires_an_attributed_echo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attach_transport(&mut stream).await;
+            authorize(&mut stream, 0).await;
+            assert_eq!(verify_mode(&mut stream, 0x01).await, 3);
+            expect_request(&mut stream, &[0x4e, 0x81, 0x47, 0x8a, 0x10]).await;
+            indication(&mut stream, DEVICE ^ 1, &[0x4e, 0x41, 0x47, 0x8a, 0x10]).await;
+            indication(&mut stream, DEVICE, &[0x4e, 0x41, 0x47, 0x8b, 0x10]).await;
+            expect_request(&mut stream, &[0xce]).await;
+            indication(&mut stream, DEVICE, &[0x52, 0x41, 0x47, 0x8a, 0x10]).await;
+            expect_request(&mut stream, &[0xd2]).await;
+            indication(&mut stream, DEVICE, &[0xce]).await;
+
+            // An independent read after the write is still possible.
+            expect_request(&mut stream, &[0x52, 0x01, 0x47, 0x8a]).await;
+            indication(&mut stream, DEVICE, &[0xd2]).await;
+            indication(&mut stream, DEVICE, &[0x56, 0x41, 0x47, 0x8a, 0x10]).await;
+            expect_request(&mut stream, &[0xd6]).await;
+            detach(&mut stream, true).await;
+        };
+        let client = async {
+            let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                .await
+                .unwrap();
+            assert_eq!(
+                session
+                    .enable_memory_write_verification()
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            session.authorize_free_access().await.unwrap();
+            assert_eq!(
+                session
+                    .write_memory_verified(0x478a, &[0x10])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            session.enable_memory_write_verification().await.unwrap();
+            session.enable_memory_write_verification().await.unwrap();
+            assert_eq!(
+                session
+                    .write_memory(0x478a, &[0x10])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            session
+                .write_memory_verified(0x478a, &[0x10])
+                .await
+                .unwrap();
+            assert_eq!(session.read_memory(0x478a, 1).await.unwrap(), [0x10]);
+            session.close().await.unwrap();
+        };
+        time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_mode_rejects_wrong_bytes_and_a_transport_ack_without_an_echo() {
+        for echo in [Some(0x20), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway = listener.local_addr().unwrap();
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                attach_transport(&mut stream).await;
+                authorize(&mut stream, 0).await;
+                assert_eq!(verify_mode(&mut stream, 0x04).await, 2);
+                expect_request(&mut stream, &[0x4a, 0x81, 0x47, 0x8a, 0x10]).await;
+                indication(&mut stream, DEVICE, &[0xca]).await;
+                if let Some(value) = echo {
+                    indication(&mut stream, DEVICE, &[0x4a, 0x41, 0x47, 0x8a, value]).await;
+                    expect_request(&mut stream, &[0xca]).await;
+                }
+                detach(&mut stream, true).await;
+            };
+            let client = async {
+                let mut session = System7Session::connect(gateway, SLOT, DEVICE)
+                    .await
+                    .unwrap();
+                session.authorize_free_access().await.unwrap();
+                session.enable_memory_write_verification().await.unwrap();
+                let result = time::timeout(
+                    Duration::from_millis(500),
+                    session.write_memory_verified(0x478a, &[0x10]),
+                )
+                .await;
+                if echo.is_some() {
+                    assert_eq!(
+                        result.unwrap().unwrap_err().kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                } else {
+                    assert!(result.is_err());
+                }
+                assert_eq!(
+                    session.restart().await.unwrap_err().kind(),
+                    io::ErrorKind::NotConnected
+                );
+                session.close().await.unwrap();
+            };
+            time::timeout(Duration::from_secs(2), async {
+                tokio::join!(server, client)
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

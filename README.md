@@ -18,7 +18,7 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
 | Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. An optional property inspection reports individual outcomes for a bounded set of standard device properties. Descriptor readback and property queries were verified on a real TP1 device. |
 | System 7 table readback and planning | Capture group address and association tables from the supported `0x0705` layout. Project new links over a saved readback for the MDT BE-TA55P8.02 application. Table reads have been verified on TP1 hardware. |
-| System 7 table-only download | Preview and apply add-only links for [supported MDT push buttons](#apply-new-links-to-a-supported-mdt-keypad). Both profiles have been verified on TP1 hardware. |
+| System 7 partial download | Preview and apply scoped links for [supported MDT push buttons](#apply-new-links-to-a-supported-mdt-keypad). Both profiles have verified TP1 table downloads, including status link programming. The parameter transport has been verified on TP1. The external-mode transition is tested in simulation. |
 | Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
 The browser planner and migration tools work on project files. KNX management runs through separate CLI commands. The specification tracks application and parameter downloads, broader device readback, and the remaining acceptance criteria.
@@ -157,13 +157,19 @@ Run `download-system7-links` to preview the change on a plain TP1 line. The comm
 
 | Product and application | Button | Supported object links |
 | --- | --- | --- |
-| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 5, third row left | Switch 40, optional feedback 41 |
-| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 6, third row right | Switch 50 and feedback 51 |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 5, third row left | Switch 40, optional feedback 41 and status LED 96 |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 6, third row right | Switch 50, feedback 51, optional status LED 97 |
 | MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 7, bottom left | Switch 60, feedback 61, optional status LED 98 |
-| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 8, bottom right | Switch 70 and feedback 71 |
-| MDT BE-TA55P4.02 · `M-0083_A-0226-20-90A5` | 3, bottom left | Switch 20 only |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 8, bottom right | Switch 70, feedback 71, optional status LED 99 |
+| MDT BE-TA55P4.02 · `M-0083_A-0226-20-90A5` | 3, bottom left | Switch 20, optional external status LED 54 on a separate group |
 
-Each selected button needs an existing independent one-bit toggle configuration. Use distinct new group addresses for the switch and feedback. When linking object 98, use button 7's feedback address.
+Each selected button needs an existing independent one-bit toggle configuration. Use distinct group addresses for the switch and feedback. On the eight-button keypad, configure the status LED to react to an external object and link it to that button's feedback address. On an already linked button, supply the LED link alone to reuse its feedback group. The command checks for a single active association on each existing switch and feedback object. If the button has a switch link and still needs feedback, supply the new feedback and LED links together.
+
+On the four-button keypad, an LED-only retrofit can add object 54 to a new one-bit status group published by an external source once the switch link is active.
+
+Use `read-system7-leds` with the device address, gateway and tunnel address to inspect the supported keypads. The report includes LED mode, colors, active associations, descriptors, and device-wide lock and power-return settings.
+
+Use `--configure-status-leds` to include an external-mode change for the LEDs listed in `--link`. The preview lists the exact parameter bytes that would change. Color, blinking, and priority settings retain their current values. To replace an existing link on four-button object 54, supply the exact current group with `--replace-status-led-from` and a fresh group with `--link`. The device must report a single active association for the LED at the expected old address.
 
 ```sh
 # Eight-button keypad example
@@ -171,13 +177,23 @@ cargo run --locked -- download-system7-links 1.1.20 \
   --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
   --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
 
+# Add a status LED when feedback object 51 already uses 15/0/24
+cargo run --locked -- download-system7-links 1.1.20 \
+  --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
+  --link 97=15/0/24 --configure-status-leds
+
 # Four-button keypad example
 cargo run --locked -- download-system7-links 1.1.22 \
   --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
   --link 20=15/0/23
+
+# Replace the four-button keypad's status LED group
+cargo run --locked -- download-system7-links 1.1.22 \
+  --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
+  --link 54=15/0/26 --replace-status-led-from 15/0/25
 ```
 
-Apply the preview by repeating the command with `--apply PLAN_ID --backup /private/path/keypad-tables.json`. The command reads the device again and saves the original tables before writing. The partial download adds the new associations, preserves existing associations and their precedence, and changes only the communication-enable bit of a selected object descriptor when needed. The keypad restarts briefly. After reconnecting, the command verifies the written ranges, individual address, and original parameter digest.
+Apply the preview by repeating the command with the same options plus `--apply PLAN_ID --backup /private/path/keypad-tables.json`. The command reads the device again and saves the original tables before writing. It preserves every existing association outside the explicitly selected replacement and changes only the communication-enable bit of a selected object descriptor when needed. The keypad restarts briefly. After reconnecting, the command verifies the written table ranges, individual address, and expected parameter contents.
 
 The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 

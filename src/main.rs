@@ -114,6 +114,16 @@ enum Command {
         #[command(flatten)]
         connection: ConnectionArgs,
     },
+    /// Read status LED parameters and installed links on a supported MDT keypad.
+    ReadSystem7Leds {
+        #[arg(value_name = "DEVICE_ADDRESS")]
+        address: String,
+        /// The expected six-byte serial number, if the device reports one.
+        #[arg(long)]
+        serial: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
+    },
     /// Plan new links from a System 7 table snapshot and existing project addresses.
     PlanSystem7Links {
         #[arg(value_name = "DEVICE_ADDRESS")]
@@ -128,7 +138,7 @@ enum Command {
         #[arg(long, required = true, value_name = "OBJECT=ADDRESS", value_parser = parse_system7_link)]
         link: Vec<system7_tables::NewLink>,
     },
-    /// Preview or apply a table-only link download for the supported MDT keypad.
+    /// Preview or apply a partial link download for a supported MDT keypad.
     DownloadSystem7Links {
         #[arg(value_name = "DEVICE_ADDRESS")]
         address: String,
@@ -139,6 +149,12 @@ enum Command {
         baseline_project: Vec<PathBuf>,
         #[arg(long, required = true, value_name = "OBJECT=ADDRESS", value_parser = parse_system7_link)]
         link: Vec<system7_tables::NewLink>,
+        /// Also configure the explicitly linked status LEDs to follow their KNX objects.
+        #[arg(long)]
+        configure_status_leds: bool,
+        /// Replace the supported status LED's single current association to this group.
+        #[arg(long, value_name = "GROUP_ADDRESS", value_parser = parse_group_address)]
+        replace_status_led_from: Option<u16>,
         /// Apply only if a fresh preview produces this exact plan ID.
         #[arg(long, requires = "backup", value_name = "PLAN_ID")]
         apply: Option<String>,
@@ -343,6 +359,26 @@ async fn main() -> Result<()> {
             tables.decoded()?;
             println!("{}", serde_json::to_string_pretty(&tables)?);
         }
+        Command::ReadSystem7Leds {
+            address,
+            serial,
+            connection,
+        } => {
+            let Some(connection) = connection.connection()? else {
+                bail!("System 7 LED diagnostics require --gateway and --tunnel-address.");
+            };
+            let report = system7_download::read_status_leds(
+                connection.gateway,
+                connection.individual_address,
+                parse_individual_address(&address)?,
+                serial
+                    .as_deref()
+                    .map(commission::parse_serial)
+                    .transpose()?,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::PlanSystem7Links {
             address,
             readback,
@@ -371,6 +407,8 @@ async fn main() -> Result<()> {
             serial,
             baseline_project,
             link,
+            configure_status_leds,
+            replace_status_led_from,
             apply,
             backup,
             connection,
@@ -389,6 +427,8 @@ async fn main() -> Result<()> {
                     .transpose()?,
                 links: &link,
                 unavailable_groups: &unavailable,
+                configure_status_leds,
+                replace_status_led_from,
             };
             let report =
                 system7_download::download(request, apply.as_deref().zip(backup.as_deref()))

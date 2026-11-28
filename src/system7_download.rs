@@ -1,9 +1,10 @@
-//! Table-only partial downloads for the supported MDT System 7 application profiles.
+//! Scoped partial downloads for the supported MDT System 7 application profiles.
 //!
 //! The profile constants come from the manufacturer's load procedure. See
 //! https://github.com/tmbo/bussard/issues/469 for the observed partial-load order
 //! and https://github.com/tmbo/bussard/blob/0.12.0/dev/system7-spec.md for the
-//! System 7 load records. The application and parameter segments are read-only.
+//! System 7 load records. Only explicitly selected status LED modes can change
+//! in the existing parameter segment.
 
 use std::{collections::BTreeSet, io, io::Write, net::SocketAddr, path::Path, time::Duration};
 
@@ -16,7 +17,7 @@ use crate::{
     commission::lock_gateway,
     system7_image::{
         self, Baseline, DownloadImages, EIGHT_FOLD, FOUR_FOLD, GROUP_ADDRESS_ENTRIES_START,
-        GROUP_OBJECT_TABLE_START, Profile,
+        GROUP_OBJECT_TABLE_START, ParameterChange, Profile, StatusLedDiagnostics,
     },
     system7_readback::System7Session,
     system7_tables::{
@@ -45,6 +46,8 @@ pub(crate) struct Request<'a> {
     pub serial: Option<[u8; 6]>,
     pub links: &'a [NewLink],
     pub unavailable_groups: &'a BTreeSet<u16>,
+    pub configure_status_leds: bool,
+    pub replace_status_led_from: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +58,14 @@ pub(crate) struct DownloadReport {
     pub links: Vec<NewLink>,
     pub images: DownloadImages,
     pub verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StatusLedReport {
+    individual_address: String,
+    application: &'static str,
+    parameter_hash: String,
+    diagnostics: StatusLedDiagnostics,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,31 +92,66 @@ impl DeviceImage {
     }
 }
 
+/// Reads only the known application's status LED configuration and associations.
+pub(crate) async fn read_status_leds(
+    gateway: SocketAddr,
+    tunnel_address: u16,
+    target: u16,
+    serial: Option<[u8; 6]>,
+) -> Result<StatusLedReport> {
+    verify_management_address(tunnel_address, target)?;
+    let _gateway_lock = lock_gateway(gateway)?;
+    let mut session = open_management(gateway, tunnel_address, target).await?;
+    let report: Result<_> = async {
+        let (profile, serial) = verify_device(&mut session, serial, None).await?;
+        let before = capture(&mut session, profile, serial).await?;
+        let diagnostics =
+            system7_image::status_led_diagnostics(profile, &before.baseline(), target)?;
+        Ok(StatusLedReport {
+            individual_address: format_address(target),
+            application: profile.application_id,
+            parameter_hash: before.parameter_hash,
+            diagnostics,
+        })
+    }
+    .await;
+    let closed = session.close().await;
+    let report = report?;
+    closed.context("Close status LED readback session")?;
+    Ok(report)
+}
+
 /// Preview or execute the exact plan against a freshly read, identified device.
 pub(crate) async fn download(
     request: Request<'_>,
     apply: Option<(&str, &Path)>,
 ) -> Result<DownloadReport> {
-    ensure!(
-        request.target & 0xff != 0 && request.target != u16::MAX,
-        "Specify an assigned TP device address"
-    );
-    ensure!(
-        request.tunnel_address >> 8 == request.target >> 8,
-        "The management tunnel must be on the target device's line"
-    );
+    verify_management_address(request.tunnel_address, request.target)?;
     let _gateway_lock = lock_gateway(request.gateway)?;
     let mut session = open(&request).await?;
     let prepared = async {
         let (profile, serial) = verify_device(&mut session, request.serial, None).await?;
         let before = capture(&mut session, profile, serial).await?;
-        let images = system7_image::prepare(profile, &before.baseline(), request.target, request.links, request.unavailable_groups)?;
+        let images = system7_image::prepare(
+            profile,
+            &before.baseline(),
+            request.target,
+            request.links,
+            request.unavailable_groups,
+            request.configure_status_leds,
+            request.replace_status_led_from,
+        )?;
+        let desired_parameters = parameters_after(&before, &images.parameter_changes)?;
         let plan_id = fingerprint(&(request.target, &before, &images))?;
         if let Some((expected_id, backup)) = apply {
             ensure!(expected_id == plan_id, "The device or the requested links changed since preview. No configuration was written");
+            if !images.parameter_changes.is_empty() {
+                verify_parameters(&mut session, profile, &before.parameters).await
+                    .context("Recheck the parameter baseline before writing")?;
+            }
             save_backup(backup, request.target, &plan_id, &before, &images)?;
         }
-        Ok::<_, anyhow::Error>((before, DownloadReport {
+        Ok::<_, anyhow::Error>((before, desired_parameters, DownloadReport {
             individual_address: format_address(request.target),
             application: profile.application_id,
             plan_id,
@@ -114,7 +160,7 @@ pub(crate) async fn download(
             verified: false,
         }))
     }.await;
-    let (before, mut report) = match prepared {
+    let (before, desired_parameters, mut report) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             let _ = session.close().await;
@@ -132,14 +178,32 @@ pub(crate) async fn download(
         associations: &report.images.association_table,
         objects: &report.images.group_object_table,
     };
-    let change = program(&mut session, &desired, STATE_LOADED, before.profile).await;
+    let parameter_addresses: Vec<_> = report
+        .images
+        .parameter_changes
+        .iter()
+        .map(|change| change.address)
+        .collect();
+    let parameter_writes = (!parameter_addresses.is_empty()).then_some(ParameterWrites {
+        before: &before.parameters,
+        after: &desired_parameters,
+        addresses: &parameter_addresses,
+    });
+    let change = program(
+        &mut session,
+        &desired,
+        STATE_LOADED,
+        before.profile,
+        parameter_writes,
+    )
+    .await;
     let _ = session.close().await;
     let verified = match change {
-        Ok(()) => verify_after_restart(&request, &desired, &before).await,
+        Ok(()) => verify_after_restart(&request, &desired, &before, &desired_parameters).await,
         Err(error) => Err(error),
     };
     if let Err(error) = verified {
-        let recovery = recover(&request, &before, &desired).await;
+        let recovery = recover(&request, &before, &desired, &desired_parameters).await;
         match recovery {
             Ok(()) => bail!(
                 "Partial download failed. The original tables and parameters were verified after recovery. {error:#}"
@@ -154,9 +218,28 @@ pub(crate) async fn download(
     Ok(report)
 }
 
+fn verify_management_address(tunnel_address: u16, target: u16) -> Result<()> {
+    ensure!(
+        target & 0xff != 0 && target != u16::MAX,
+        "Specify an assigned TP device address"
+    );
+    ensure!(
+        tunnel_address >> 8 == target >> 8,
+        "The management tunnel must be on the target device's line"
+    );
+    Ok(())
+}
+
 async fn open(request: &Request<'_>) -> Result<System7Session> {
-    let mut session =
-        System7Session::connect(request.gateway, request.tunnel_address, request.target).await?;
+    open_management(request.gateway, request.tunnel_address, request.target).await
+}
+
+async fn open_management(
+    gateway: SocketAddr,
+    tunnel_address: u16,
+    target: u16,
+) -> Result<System7Session> {
+    let mut session = System7Session::connect(gateway, tunnel_address, target).await?;
     if let Err(error) = session.authorize_free_access().await {
         let _ = session.close().await;
         return Err(error).context("Authorize standard System 7 management access");
@@ -271,10 +354,29 @@ async fn read_parameters(session: &mut System7Session, profile: &Profile) -> Res
         .context("Read parameter segment for change detection")
 }
 
-async fn parameters(session: &mut System7Session, profile: &Profile) -> Result<String> {
-    Ok(hex(&Sha256::digest(
-        read_parameters(session, profile).await?,
-    )))
+fn parameter_offset(profile: &Profile, address: u16) -> Result<usize> {
+    address
+        .checked_sub(profile.parameter_start)
+        .map(usize::from)
+        .filter(|&offset| offset < profile.parameter_size)
+        .with_context(|| {
+            format!("LED mode address 0x{address:04x} is outside the parameter segment")
+        })
+}
+
+fn parameters_after(before: &DeviceImage, changes: &[ParameterChange]) -> Result<Vec<u8>> {
+    let mut parameters = before.parameters.clone();
+    let mut seen = BTreeSet::new();
+    for change in changes {
+        let offset = parameter_offset(before.profile, change.address)?;
+        ensure!(
+            seen.insert(change.address) && parameters[offset] == change.before,
+            "Invalid captured LED mode at 0x{:04x}",
+            change.address
+        );
+        parameters[offset] = change.after;
+    }
+    Ok(parameters)
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
@@ -316,6 +418,8 @@ trait DownloadWire {
     async fn read_state(&mut self, object: u8) -> io::Result<u8>;
     async fn read(&mut self, address: u16, len: usize) -> io::Result<Vec<u8>>;
     async fn write(&mut self, address: u16, bytes: &[u8]) -> io::Result<()>;
+    async fn enable_led_write_verification(&mut self) -> io::Result<()>;
+    async fn write_led_mode(&mut self, address: u16, byte: u8) -> io::Result<()>;
     async fn restart(&mut self) -> io::Result<()>;
 }
 
@@ -338,6 +442,14 @@ impl DownloadWire for System7Session {
 
     async fn write(&mut self, address: u16, bytes: &[u8]) -> io::Result<()> {
         self.write_memory(address, bytes).await
+    }
+
+    async fn enable_led_write_verification(&mut self) -> io::Result<()> {
+        self.enable_memory_write_verification().await
+    }
+
+    async fn write_led_mode(&mut self, address: u16, byte: u8) -> io::Result<()> {
+        self.write_memory_verified(address, &[byte]).await
     }
 
     async fn restart(&mut self) -> io::Result<()> {
@@ -363,15 +475,23 @@ impl TableWrites<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParameterWrites<'a> {
+    before: &'a [u8],
+    after: &'a [u8],
+    addresses: &'a [u16],
+}
+
 async fn program(
     wire: &mut impl DownloadWire,
     tables: &TableWrites<'_>,
     app_state: u8,
     profile: &Profile,
+    parameters: Option<ParameterWrites<'_>>,
 ) -> Result<()> {
     ensure!(
         [STATE_LOADED, STATE_LOADING].contains(&app_state),
-        "Application load state {app_state} prevents a table-only operation"
+        "Application load state {app_state} prevents a partial download"
     );
     for object in [ADDRESS_LSM, ASSOCIATION_LSM] {
         control(wire, object, simple_event(UNLOAD), STATE_UNLOADED).await?;
@@ -404,11 +524,15 @@ async fn program(
         )
         .await?;
     }
-    // ETS brackets the object table with the application's LSM, without
-    // unloading it or allocating any RAM, application or parameter segment.
+    // The System 7 partial procedure also writes changed parameter octets
+    // inside the application LSM bracket without allocating or changing tasks.
+    // https://github.com/tmbo/bussard/blob/0.12.0/crates/bussard-download/src/flash/partial.rs#L47-L57
     wire.write(GROUP_OBJECT_TABLE_START, tables.objects)
         .await
         .context("Write group object table")?;
+    if let Some(parameters) = parameters {
+        write_led_modes(wire, profile, parameters).await?;
+    }
     control(
         wire,
         APPLICATION_LSM,
@@ -418,9 +542,39 @@ async fn program(
     .await?;
 
     verify_tables(wire, tables).await?;
+    if let Some(parameters) = parameters {
+        verify_parameters(wire, profile, parameters.after).await?;
+    }
     wire.restart()
         .await
-        .context("Send basic restart after table verification")?;
+        .context("Send basic restart after verifying the download")?;
+    Ok(())
+}
+
+async fn write_led_modes(
+    wire: &mut impl DownloadWire,
+    profile: &Profile,
+    parameters: ParameterWrites<'_>,
+) -> Result<()> {
+    if !parameters.addresses.is_empty() {
+        wire.enable_led_write_verification()
+            .await
+            .context("Enable System 7 verification for the LED mode writes")?;
+    }
+    for &address in parameters.addresses {
+        let offset = parameter_offset(profile, address)?;
+        let actual = wire
+            .read(address, 1)
+            .await
+            .with_context(|| format!("Recheck LED mode at 0x{address:04x}"))?;
+        ensure!(
+            actual == [parameters.before[offset]],
+            "LED mode at 0x{address:04x} changed since capture"
+        );
+        wire.write_led_mode(address, parameters.after[offset])
+            .await
+            .with_context(|| format!("Write LED mode at 0x{address:04x}"))?;
+    }
     Ok(())
 }
 
@@ -520,10 +674,27 @@ async fn verify_tables(wire: &mut impl DownloadWire, tables: &TableWrites<'_>) -
     Ok(())
 }
 
+async fn verify_parameters(
+    wire: &mut impl DownloadWire,
+    profile: &Profile,
+    expected: &[u8],
+) -> Result<()> {
+    let actual = wire
+        .read(profile.parameter_start, profile.parameter_size)
+        .await
+        .context("Read full parameter segment for verification")?;
+    ensure!(
+        actual == expected,
+        "The device parameter segment differs from the expected image"
+    );
+    Ok(())
+}
+
 async fn verify_after_restart(
     request: &Request<'_>,
     expected: &TableWrites<'_>,
     before: &DeviceImage,
+    expected_parameters: &[u8],
 ) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let mut session = reconnect(request)
@@ -533,10 +704,7 @@ async fn verify_after_restart(
         verify_device(&mut session, before.serial, Some(before.profile)).await?;
         verify_tables(&mut session, expected).await?;
         verify_individual_address(&mut session, request.target).await?;
-        ensure!(
-            parameters(&mut session, before.profile).await? == before.parameter_hash,
-            "The device parameter segment differs from the original snapshot"
-        );
+        verify_parameters(&mut session, before.profile, expected_parameters).await?;
         Ok(())
     }
     .await;
@@ -568,6 +736,7 @@ async fn recover(
     request: &Request<'_>,
     before: &DeviceImage,
     attempted: &TableWrites<'_>,
+    attempted_parameters: &[u8],
 ) -> Result<()> {
     let original = TableWrites {
         count: &before.address_table[..1],
@@ -579,8 +748,9 @@ async fn recover(
     let restored = async {
         verify_device(&mut session, before.serial, Some(before.profile)).await?;
         verify_individual_address(&mut session, request.target).await?;
-        ensure!(parameters(&mut session, before.profile).await? == before.parameter_hash, "The parameter segment differs from the backup. Recovery cannot safely restore its links");
-        if verify_tables(&mut session, &original).await.is_ok() {
+        let active_parameters = read_parameters(&mut session, before.profile).await?;
+        let rollback = parameter_rollback(before, attempted_parameters, &active_parameters)?;
+        if rollback.is_empty() && verify_tables(&mut session, &original).await.is_ok() {
             return Ok(false);
         }
         let mut state = session
@@ -597,15 +767,52 @@ async fn recover(
                 .await
                 .context("Wait for application load state before recovery")?;
         }
-        program(&mut session, &original, state, before.profile).await?;
+        let rollback_parameters =
+            (attempted_parameters != before.parameters).then_some(ParameterWrites {
+                before: &active_parameters,
+                after: &before.parameters,
+                addresses: &rollback,
+            });
+        program(
+            &mut session,
+            &original,
+            state,
+            before.profile,
+            rollback_parameters,
+        )
+        .await?;
         Ok::<_, anyhow::Error>(true)
     }
     .await;
     let _ = session.close().await;
     if restored? {
-        verify_after_restart(request, &original, before).await?;
+        verify_after_restart(request, &original, before, &before.parameters).await?;
     }
     Ok(())
+}
+
+fn parameter_rollback(before: &DeviceImage, attempted: &[u8], active: &[u8]) -> Result<Vec<u16>> {
+    ensure!(
+        active.len() == before.parameters.len() && active.len() == attempted.len(),
+        "The parameter segment length differs from the backup"
+    );
+    let mut addresses = Vec::new();
+    for (offset, ((&actual, &original), &expected)) in active
+        .iter()
+        .zip(&before.parameters)
+        .zip(attempted)
+        .enumerate()
+    {
+        if actual != original {
+            let address = before.profile.parameter_start + offset as u16;
+            ensure!(
+                actual == expected,
+                "Unexpected parameter byte at 0x{address:04x}. Recovery cannot safely restore the configuration"
+            );
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]
@@ -618,6 +825,8 @@ mod tests {
     enum Operation {
         Event(u8, u8),
         Write(u16, usize),
+        EnableLedWriteVerification,
+        LedWrite(u16, u8),
         Restart,
     }
 
@@ -627,6 +836,9 @@ mod tests {
         operations: Vec<Operation>,
         task_records: Vec<(u8, [u8; 10])>,
         corrupt_readback: bool,
+        parameters: Vec<u8>,
+        corrupt_parameter_readback: bool,
+        verifies_led_writes: bool,
     }
 
     impl TestDevice {
@@ -637,6 +849,9 @@ mod tests {
                 operations: Vec::new(),
                 task_records: Vec::new(),
                 corrupt_readback: false,
+                parameters: vec![0; EIGHT_FOLD.parameter_size],
+                corrupt_parameter_readback: false,
+                verifies_led_writes: false,
             }
         }
     }
@@ -663,6 +878,13 @@ mod tests {
         }
 
         async fn read(&mut self, address: u16, len: usize) -> io::Result<Vec<u8>> {
+            if let Ok(offset) = parameter_offset(&EIGHT_FOLD, address) {
+                let mut bytes = self.parameters[offset..offset + len].to_vec();
+                if len == EIGHT_FOLD.parameter_size && self.corrupt_parameter_readback {
+                    bytes[0] ^= 1;
+                }
+                return Ok(bytes);
+            }
             let mut bytes = self.tables[&address].clone();
             assert_eq!(bytes.len(), len);
             if self.corrupt_readback && address == GROUP_OBJECT_TABLE_START {
@@ -684,6 +906,23 @@ mod tests {
             Ok(())
         }
 
+        async fn enable_led_write_verification(&mut self) -> io::Result<()> {
+            assert_eq!(self.states[APPLICATION_LSM as usize], STATE_LOADING);
+            assert!(!self.verifies_led_writes);
+            self.verifies_led_writes = true;
+            self.operations.push(Operation::EnableLedWriteVerification);
+            Ok(())
+        }
+
+        async fn write_led_mode(&mut self, address: u16, byte: u8) -> io::Result<()> {
+            assert_eq!(self.states[APPLICATION_LSM as usize], STATE_LOADING);
+            assert!(self.verifies_led_writes);
+            assert!([P8_LED96, P8_LED99].contains(&address));
+            self.parameters[parameter_offset(&EIGHT_FOLD, address).unwrap()] = byte;
+            self.operations.push(Operation::LedWrite(address, byte));
+            Ok(())
+        }
+
         async fn restart(&mut self) -> io::Result<()> {
             self.operations.push(Operation::Restart);
             Ok(())
@@ -697,11 +936,47 @@ mod tests {
         objects: &[0x02, 0x07, 0x00, 0x05],
     };
 
+    const P8_LED96: u16 = 0x478a;
+    const P8_LED99: u16 = 0x47a8;
+
+    fn parameter_fixture() -> (DeviceImage, [ParameterChange; 2]) {
+        let changes = [
+            ParameterChange {
+                asap: 96,
+                address: P8_LED96,
+                before: 0x2b,
+                after: 0x1b,
+            },
+            ParameterChange {
+                asap: 99,
+                address: P8_LED99,
+                before: 0x4d,
+                after: 0x1d,
+            },
+        ];
+        let mut parameters = vec![0x61; EIGHT_FOLD.parameter_size];
+        for change in &changes {
+            parameters[parameter_offset(&EIGHT_FOLD, change.address).unwrap()] = change.before;
+        }
+        (
+            DeviceImage {
+                profile: &EIGHT_FOLD,
+                serial: None,
+                address_table: Vec::new(),
+                association_table: Vec::new(),
+                group_object_table: Vec::new(),
+                parameter_hash: hex(&Sha256::digest(&parameters)),
+                parameters,
+            },
+            changes,
+        )
+    }
+
     #[tokio::test]
     async fn partial_loads_tables_in_order_without_writing_the_individual_address_or_other_memory()
     {
         let mut device = TestDevice::new();
-        program(&mut device, &TEST_WRITES, STATE_LOADED, &EIGHT_FOLD)
+        program(&mut device, &TEST_WRITES, STATE_LOADED, &EIGHT_FOLD, None)
             .await
             .unwrap();
         use Operation::{Event, Restart, Write};
@@ -733,14 +1008,14 @@ mod tests {
     async fn refuses_an_unknown_application_state_and_checks_readback_before_restart() {
         let mut device = TestDevice::new();
         assert!(
-            program(&mut device, &TEST_WRITES, 3, &EIGHT_FOLD)
+            program(&mut device, &TEST_WRITES, 3, &EIGHT_FOLD, None)
                 .await
                 .is_err()
         );
         assert!(device.operations.is_empty());
 
         device.corrupt_readback = true;
-        let error = program(&mut device, &TEST_WRITES, STATE_LOADED, &EIGHT_FOLD)
+        let error = program(&mut device, &TEST_WRITES, STATE_LOADED, &EIGHT_FOLD, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("0x4400"));
@@ -751,7 +1026,7 @@ mod tests {
     async fn recovery_can_restore_the_object_table_with_the_application_already_loading() {
         let mut device = TestDevice::new();
         device.states[APPLICATION_LSM as usize] = STATE_LOADING;
-        program(&mut device, &TEST_WRITES, STATE_LOADING, &EIGHT_FOLD)
+        program(&mut device, &TEST_WRITES, STATE_LOADING, &EIGHT_FOLD, None)
             .await
             .unwrap();
         assert!(
@@ -765,6 +1040,135 @@ mod tests {
                 .contains(&Operation::Event(APPLICATION_LSM, LOAD_COMPLETED))
         );
         assert_eq!(device.operations.last(), Some(&Operation::Restart));
+    }
+
+    #[tokio::test]
+    async fn led_modes_use_verified_one_byte_writes_in_the_existing_application_bracket() {
+        let (before, changes) = parameter_fixture();
+        let after = parameters_after(&before, &changes).unwrap();
+        let mut device = TestDevice::new();
+        device.parameters.clone_from(&before.parameters);
+        program(
+            &mut device,
+            &TEST_WRITES,
+            STATE_LOADED,
+            &EIGHT_FOLD,
+            Some(ParameterWrites {
+                before: &before.parameters,
+                after: &after,
+                addresses: &[P8_LED96, P8_LED99],
+            }),
+        )
+        .await
+        .unwrap();
+
+        use Operation::{EnableLedWriteVerification, Event, LedWrite, Restart, Write};
+        assert!(device.operations.ends_with(&[
+            Event(3, START_LOADING),
+            Write(GROUP_OBJECT_TABLE_START, TEST_WRITES.objects.len()),
+            EnableLedWriteVerification,
+            LedWrite(P8_LED96, 0x1b),
+            LedWrite(P8_LED99, 0x1d),
+            Event(3, LOAD_COMPLETED),
+            Restart,
+        ]));
+        assert_eq!(device.parameters, after);
+        assert_eq!(device.parameters[0], before.parameters[0]);
+    }
+
+    #[tokio::test]
+    async fn refuses_parameter_drift_and_detects_changed_untouched_bytes_before_restart() {
+        let (before, changes) = parameter_fixture();
+        let after = parameters_after(&before, &changes).unwrap();
+        let parameters = ParameterWrites {
+            before: &before.parameters,
+            after: &after,
+            addresses: &[P8_LED96, P8_LED99],
+        };
+        let mut device = TestDevice::new();
+        device.parameters.clone_from(&before.parameters);
+        device.parameters[parameter_offset(&EIGHT_FOLD, P8_LED96).unwrap()] = 0x27;
+        let error = program(
+            &mut device,
+            &TEST_WRITES,
+            STATE_LOADED,
+            &EIGHT_FOLD,
+            Some(parameters),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("changed since capture"));
+        assert!(
+            !device
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, Operation::LedWrite(..) | Operation::Restart))
+        );
+
+        let mut device = TestDevice::new();
+        device.parameters.clone_from(&before.parameters);
+        device.corrupt_parameter_readback = true;
+        let error = program(
+            &mut device,
+            &TEST_WRITES,
+            STATE_LOADED,
+            &EIGHT_FOLD,
+            Some(parameters),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the expected image")
+        );
+        assert!(!device.operations.contains(&Operation::Restart));
+    }
+
+    #[tokio::test]
+    async fn rollback_reverses_only_applied_led_modes_and_refuses_any_other_changes() {
+        let (before, changes) = parameter_fixture();
+        let attempted = parameters_after(&before, &changes).unwrap();
+        let mut active = before.parameters.clone();
+        let first = parameter_offset(&EIGHT_FOLD, P8_LED96).unwrap();
+        let second = parameter_offset(&EIGHT_FOLD, P8_LED99).unwrap();
+        active[second] = attempted[second];
+        assert!(
+            parameter_rollback(&before, &attempted, &before.parameters)
+                .unwrap()
+                .is_empty()
+        );
+        let addresses = parameter_rollback(&before, &attempted, &active).unwrap();
+        assert_eq!(addresses, [P8_LED99]);
+
+        let mut device = TestDevice::new();
+        device.parameters.clone_from(&active);
+        device.states[APPLICATION_LSM as usize] = STATE_LOADING;
+        program(
+            &mut device,
+            &TEST_WRITES,
+            STATE_LOADING,
+            &EIGHT_FOLD,
+            Some(ParameterWrites {
+                before: &active,
+                after: &before.parameters,
+                addresses: &addresses,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(device.parameters, before.parameters);
+        assert!(
+            device
+                .operations
+                .contains(&Operation::LedWrite(P8_LED99, 0x4d))
+        );
+
+        active[0] ^= 1;
+        assert!(parameter_rollback(&before, &attempted, &active).is_err());
+        active[0] = before.parameters[0];
+        active[first] = 0x31;
+        assert!(parameter_rollback(&before, &attempted, &active).is_err());
     }
 
     #[test]
@@ -790,7 +1194,7 @@ mod tests {
             objects: &objects,
             ..TEST_WRITES
         };
-        program(&mut device, &tables, STATE_LOADED, &FOUR_FOLD)
+        program(&mut device, &tables, STATE_LOADED, &FOUR_FOLD, None)
             .await
             .unwrap();
         assert_eq!(

@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, fmt};
 
 use serde::Serialize;
 
-use crate::system7_tables::{self, DecodedTables, NewLink};
+use crate::system7_tables::{self, DecodedTables, NewLink, Replacement};
 
 pub(crate) const GROUP_ADDRESS_ENTRIES_START: u16 = system7_tables::ADDRESS_TABLE_START + 3;
 pub(crate) const GROUP_OBJECT_TABLE_START: u16 = 0x4400;
@@ -26,6 +26,11 @@ const CONFIG_WRITE: u8 = 0x10;
 const CONFIG_TRANSMIT: u8 = 0x40;
 const CONFIG_UPDATE: u8 = 0x80;
 const ROLE_FLAGS: u8 = CONFIG_READ | CONFIG_WRITE | CONFIG_TRANSMIT | CONFIG_UPDATE;
+const LED_FUNCTION_MASK: u8 = 0x0f;
+const LED_EXTERNAL_OBJECT: u8 = 0x01;
+const LED_INACTIVE: u8 = 0x00;
+const LED_INTERNAL_OBJECT: u8 = 0x02;
+const LED_BUTTON_ACTIVATION: u8 = 0x04;
 
 pub(crate) struct Baseline<'a> {
     pub(crate) address_table: &'a [u8],
@@ -34,8 +39,8 @@ pub(crate) struct Baseline<'a> {
     pub(crate) parameters: &'a [u8],
 }
 
-/// Active ranges only. The address table's individual address at +1..+3
-/// and the bytes outside these ranges are intentionally outside the images.
+/// Active table ranges and individually permitted parameter byte changes.
+/// Address-table writes skip the individual address at +1..+3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct DownloadImages {
     pub(crate) address_count: [u8; 1],
@@ -43,6 +48,10 @@ pub(crate) struct DownloadImages {
     pub(crate) association_table: Vec<u8>,
     pub(crate) group_object_table: Vec<u8>,
     pub(crate) flag_changes: Vec<FlagChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parameter_changes: Vec<ParameterChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) replacement: Option<Replacement>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -51,6 +60,58 @@ pub(crate) struct FlagChange {
     pub(crate) address: u16,
     pub(crate) before: u8,
     pub(crate) after: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ParameterChange {
+    pub(crate) asap: u8,
+    pub(crate) address: u16,
+    pub(crate) before: u8,
+    pub(crate) after: u8,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct StatusLedDiagnostics {
+    application: &'static str,
+    individual_address: u16,
+    led_lock: ParameterRead,
+    led_lock_object: ObjectRead,
+    orientation_mode: ParameterRead,
+    orientation_object: ObjectRead,
+    power_return: ParameterRead,
+    request_led_status_on_power_return: bool,
+    leds: Vec<LedRead>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ParameterRead {
+    address: u16,
+    value: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct ObjectRead {
+    asap: u8,
+    group_addresses: Vec<u16>,
+    communication_enabled: bool,
+    descriptor: [u8; DESCRIPTOR_SIZE],
+}
+
+#[derive(Debug, Serialize)]
+struct LedRead {
+    button: u8,
+    #[serde(flatten)]
+    object: ObjectRead,
+    raw_block: [u8; 10],
+    mode: ParameterRead,
+    function: &'static str,
+    on_color: ParameterRead,
+    on_color_name: &'static str,
+    off_color: ParameterRead,
+    off_color_name: &'static str,
+    blinking: ParameterRead,
+    priority: ParameterRead,
+    cyclic_read: ParameterRead,
 }
 
 #[derive(Debug)]
@@ -97,7 +158,19 @@ struct KeyProfile {
     command: ObjectRole,
     feedback: Option<ObjectRole>,
     feedback_required: bool,
-    led: Option<ObjectRole>,
+    led: Option<LedRole>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LedRole {
+    object: ObjectRole,
+    parameter_base: usize,
+}
+
+struct LinkScope {
+    changed_roles: Vec<ObjectRole>,
+    reused_links: Vec<NewLink>,
+    parameter_changes: Vec<ParameterChange>,
 }
 
 #[derive(Debug)]
@@ -107,6 +180,8 @@ pub(crate) struct Profile {
     pub(crate) hardware: [u8; 6],
     pub(crate) parameter_start: u16,
     pub(crate) parameter_size: usize,
+    led_lock_offset: usize,
+    led_lock_asap: u8,
     object_count: usize,
     keys: &'static [KeyProfile],
 }
@@ -137,6 +212,13 @@ const fn feedback(asap: u8, data_pointer: u16) -> ObjectRole {
     }
 }
 
+const fn external_led(asap: u8, data_pointer: u16, parameter_base: usize) -> LedRole {
+    LedRole {
+        object: feedback(asap, data_pointer),
+        parameter_base,
+    }
+}
+
 const LOWER_KEYS: [KeyProfile; 4] = [
     KeyProfile {
         number: 5,
@@ -144,7 +226,7 @@ const LOWER_KEYS: [KeyProfile; 4] = [
         command: switch(40, 0x0784),
         feedback: Some(feedback(41, 0x07a4)),
         feedback_required: false,
-        led: None,
+        led: Some(external_led(96, 0x08ac, 442)),
     },
     KeyProfile {
         number: 6,
@@ -152,7 +234,7 @@ const LOWER_KEYS: [KeyProfile; 4] = [
         command: switch(50, 0x0788),
         feedback: Some(feedback(51, 0x07a8)),
         feedback_required: true,
-        led: None,
+        led: Some(external_led(97, 0x08ad, 452)),
     },
     KeyProfile {
         number: 7,
@@ -160,7 +242,7 @@ const LOWER_KEYS: [KeyProfile; 4] = [
         command: switch(60, 0x078c),
         feedback: Some(feedback(61, 0x07ac)),
         feedback_required: true,
-        led: Some(feedback(98, 0x08ae)),
+        led: Some(external_led(98, 0x08ae, 462)),
     },
     KeyProfile {
         number: 8,
@@ -168,7 +250,7 @@ const LOWER_KEYS: [KeyProfile; 4] = [
         command: switch(70, 0x0790),
         feedback: Some(feedback(71, 0x07b0)),
         feedback_required: true,
-        led: None,
+        led: Some(external_led(99, 0x08af, 472)),
     },
 ];
 pub(crate) const EIGHT_FOLD: Profile = Profile {
@@ -177,15 +259,20 @@ pub(crate) const EIGHT_FOLD: Profile = Profile {
     hardware: [0x00, 0x00, 0x00, 0x00, 0x02, 0x36],
     parameter_start: 0x45d0,
     parameter_size: 586,
+    led_lock_offset: 571,
+    led_lock_asap: 108,
     object_count: 115,
     keys: &LOWER_KEYS,
 };
+const FOUR_FOLD_STATUS_LED: LedRole = external_led(54, 0x07e6, 226);
 pub(crate) const FOUR_FOLD: Profile = Profile {
     application_id: "M-0083_A-0226-20-90A5",
     application: [0x00, 0x83, 0x02, 0x26, 0x20],
     hardware: [0x00, 0x00, 0x00, 0x00, 0x02, 0x38],
     parameter_start: 0x4510,
     parameter_size: 334,
+    led_lock_offset: 319,
+    led_lock_asap: 60,
     object_count: 67,
     keys: &[KeyProfile {
         number: 3,
@@ -193,10 +280,104 @@ pub(crate) const FOUR_FOLD: Profile = Profile {
         command: switch(20, 0x074c),
         feedback: None,
         feedback_required: false,
-        led: None,
+        led: Some(FOUR_FOLD_STATUS_LED),
     }],
 };
 const SWITCH_TOGGLE_PARAMETERS: [(usize, u8); 4] = [(1, 0), (3, 29), (20, 2), (33, 0)];
+
+/// Decodes only the profile's LED settings and their live group-object links.
+pub(crate) fn status_led_diagnostics(
+    profile: &Profile,
+    baseline: &Baseline<'_>,
+    expected_ia: u16,
+) -> Result<StatusLedDiagnostics, ImageError> {
+    let observed = system7_tables::decode(baseline.address_table, baseline.association_table)?;
+    if observed.individual_address != expected_ia
+        || baseline.parameters.len() != profile.parameter_size
+    {
+        return Err(ImageError::Scope(
+            "The device address or parameter size does not match the status LED profile".into(),
+        ));
+    }
+    let objects = group_object_image(profile, baseline.group_object_table, &observed)?;
+    let read_parameter = |offset: usize| ParameterRead {
+        address: profile.parameter_start + offset as u16,
+        value: baseline.parameters[offset],
+    };
+    let read_object = |asap: u8| {
+        let offset = HEADER_SIZE + DESCRIPTOR_SIZE * usize::from(asap);
+        let descriptor = [
+            objects[offset],
+            objects[offset + 1],
+            objects[offset + 2],
+            objects[offset + 3],
+        ];
+        ObjectRead {
+            asap,
+            group_addresses: observed
+                .associations
+                .iter()
+                .filter(|row| row.asap == asap)
+                .map(|row| row.group_address)
+                .collect(),
+            communication_enabled: descriptor[2] & CONFIG_COMMUNICATION != 0,
+            descriptor,
+        }
+    };
+    let leds = profile
+        .keys
+        .iter()
+        .filter_map(|key| {
+            let led = key.led?;
+            let mode = read_parameter(led.parameter_base);
+            let on_color = read_parameter(led.parameter_base + 2);
+            let off_color = read_parameter(led.parameter_base + 3);
+            Some(LedRead {
+                button: key.number,
+                object: read_object(led.object.asap),
+                raw_block: std::array::from_fn(|offset| {
+                    baseline.parameters[led.parameter_base + offset]
+                }),
+                mode,
+                function: match mode.value & LED_FUNCTION_MASK {
+                    LED_INACTIVE => "inactive",
+                    LED_EXTERNAL_OBJECT => "external_object",
+                    LED_INTERNAL_OBJECT => "internal_object",
+                    LED_BUTTON_ACTIVATION => "button_activation",
+                    _ => "unknown",
+                },
+                on_color,
+                on_color_name: color_name(on_color.value),
+                off_color,
+                off_color_name: color_name(off_color.value),
+                blinking: read_parameter(led.parameter_base + 4),
+                priority: read_parameter(led.parameter_base + 5),
+                cyclic_read: read_parameter(led.parameter_base + 8),
+            })
+        })
+        .collect();
+    let power_return = read_parameter(profile.led_lock_offset - 1);
+    Ok(StatusLedDiagnostics {
+        application: profile.application_id,
+        individual_address: observed.individual_address,
+        led_lock: read_parameter(profile.led_lock_offset),
+        led_lock_object: read_object(profile.led_lock_asap),
+        orientation_mode: read_parameter(profile.led_lock_offset + 1),
+        orientation_object: read_object(profile.led_lock_asap + 1),
+        power_return,
+        request_led_status_on_power_return: power_return.value & 0x04 != 0,
+        leds,
+    })
+}
+
+fn color_name(code: u8) -> &'static str {
+    match code {
+        0 => "off",
+        1 => "red",
+        2 => "green",
+        _ => "unknown",
+    }
+}
 
 /// Builds the three active table images over one authenticated device baseline.
 /// The caller verifies the device, application identity, and load states.
@@ -206,9 +387,10 @@ pub(crate) fn prepare(
     expected_ia: u16,
     links: &[NewLink],
     unavailable_groups: &BTreeSet<u16>,
+    program_led_modes: bool,
+    replace_status_led_from: Option<u16>,
 ) -> Result<DownloadImages, ImageError> {
     let observed = system7_tables::decode(baseline.address_table, baseline.association_table)?;
-    let plan = system7_tables::plan_new_links(&observed, expected_ia, links, unavailable_groups)?;
     if baseline.parameters.len() != profile.parameter_size {
         return Err(ImageError::Scope(format!(
             "expected {} parameter bytes for {}, got {}",
@@ -217,11 +399,30 @@ pub(crate) fn prepare(
             baseline.parameters.len()
         )));
     }
-    let roles = validate_links(profile, links, baseline.parameters)?;
-
     let mut group_object_table =
         group_object_image(profile, baseline.group_object_table, &observed)?;
-    let flag_changes = apply_communication_flags(&mut group_object_table, &roles)?;
+    let replacement = replace_status_led_from
+        .map(|expected_old| {
+            status_led_replacement(profile, &observed, &group_object_table, links, expected_old)
+        })
+        .transpose()?;
+    let scope = validate_links(
+        profile,
+        links,
+        baseline.parameters,
+        &observed,
+        &group_object_table,
+        program_led_modes,
+    )?;
+    let plan = system7_tables::plan_new_links_with_replacement(
+        &observed,
+        expected_ia,
+        links,
+        unavailable_groups,
+        &scope.reused_links,
+        replacement,
+    )?;
+    let flag_changes = apply_communication_flags(&mut group_object_table, &scope.changed_roles)?;
     let desired = plan.projected_tables;
     let address_count = [u8::try_from(desired.group_addresses.len() + 1)
         .map_err(|_| ImageError::Scope("address table count exceeds one octet".into()))?];
@@ -247,6 +448,42 @@ pub(crate) fn prepare(
         association_table,
         group_object_table,
         flag_changes,
+        parameter_changes: scope.parameter_changes,
+        replacement,
+    })
+}
+
+fn status_led_replacement(
+    profile: &Profile,
+    observed: &DecodedTables,
+    object_table: &[u8],
+    links: &[NewLink],
+    expected_old: u16,
+) -> Result<Replacement, ImageError> {
+    let scope_error = || {
+        ImageError::Scope(
+            "Status LED replacement requires a single link for four-button MDT LED object 54"
+                .into(),
+        )
+    };
+    let [link] = links else {
+        return Err(scope_error());
+    };
+    let role = FOUR_FOLD_STATUS_LED.object;
+    if profile.application_id != FOUR_FOLD.application_id || link.asap != role.asap {
+        return Err(scope_error());
+    }
+    let actual = observed_group(observed, object_table, role)?;
+    if actual != expected_old {
+        return Err(ImageError::Scope(format!(
+            "Status LED object {} is linked to group 0x{actual:04x}, expected 0x{expected_old:04x}",
+            role.asap
+        )));
+    }
+    Ok(Replacement {
+        asap: role.asap,
+        old_group_address: expected_old,
+        new_group_address: link.group_address,
     })
 }
 
@@ -254,14 +491,21 @@ fn validate_links(
     profile: &Profile,
     links: &[NewLink],
     parameters: &[u8],
-) -> Result<Vec<ObjectRole>, ImageError> {
+    observed: &DecodedTables,
+    object_table: &[u8],
+    program_led_modes: bool,
+) -> Result<LinkScope, ImageError> {
     let lookup = |asap| {
         links
             .iter()
             .find(|link| link.asap == asap)
             .map(|link| link.group_address)
     };
-    let mut roles = Vec::new();
+    let mut scope = LinkScope {
+        changed_roles: Vec::new(),
+        reused_links: Vec::new(),
+        parameter_changes: Vec::new(),
+    };
     let mut groups = BTreeSet::new();
     for key in profile.keys {
         let command = lookup(key.command.asap);
@@ -270,22 +514,74 @@ fn validate_links(
             .and_then(|role| lookup(role.asap).map(|group| (role, group)));
         let led = key
             .led
-            .and_then(|role| lookup(role.asap).map(|group| (role, group)));
+            .and_then(|role| lookup(role.object.asap).map(|group| (role, group)));
         if command.is_none() && status.is_none() && led.is_none() {
             continue;
         }
-        let command = command.ok_or_else(|| {
-            ImageError::Scope(format!("Button {} requires a switch link", key.number))
-        })?;
-        if (key.feedback_required && status.is_none())
-            || led.is_some_and(|(_, group)| Some(group) != status.map(|(_, group)| group))
-        {
+        if command.is_some() && key.feedback_required && status.is_none() {
             return Err(ImageError::Scope(format!(
-                "Button {} requires a feedback link. Its LED, if linked, must share that group",
+                "Button {} requires a feedback link",
                 key.number
             )));
         }
-        if !groups.insert(command) || status.is_some_and(|(_, group)| !groups.insert(group)) {
+        let command_group = match command {
+            Some(group) => {
+                scope.changed_roles.push(key.command);
+                group
+            }
+            None if led.is_some() => observed_group(observed, object_table, key.command)?,
+            None => {
+                return Err(ImageError::Scope(format!(
+                    "Button {} requires a switch link",
+                    key.number
+                )));
+            }
+        };
+        let mut status_group = status.map(|(_, group)| group);
+        if let Some((role, _)) = status {
+            scope.changed_roles.push(role);
+        }
+        if let Some((role, group)) = led {
+            let required_group = match (status_group, key.feedback, command) {
+                (Some(new_feedback), _, _) => new_feedback,
+                (None, Some(feedback), None) => {
+                    let existing_feedback = observed_group(observed, object_table, feedback)?;
+                    scope.reused_links.push(NewLink {
+                        asap: role.object.asap,
+                        group_address: existing_feedback,
+                    });
+                    existing_feedback
+                }
+                // A command-only profile can accept a new external status group
+                // once the switch has a verified active link of its own.
+                (None, None, None) => group,
+                _ => {
+                    return Err(ImageError::Scope(format!(
+                        "Button {} LED requires either a matching feedback link or an existing command-only switch link",
+                        key.number
+                    )));
+                }
+            };
+            if group != required_group {
+                return Err(ImageError::Scope(format!(
+                    "Button {} LED must use its matching feedback group",
+                    key.number
+                )));
+            }
+            status_group = Some(required_group);
+            if let Some(change) = led_mode_change(
+                profile,
+                key.number,
+                role,
+                parameters[role.parameter_base],
+                program_led_modes,
+            )? {
+                scope.parameter_changes.push(change);
+            }
+            scope.changed_roles.push(role.object);
+        }
+        if !groups.insert(command_group) || status_group.is_some_and(|group| !groups.insert(group))
+        {
             return Err(ImageError::Scope(
                 "Each button command and feedback require distinct group addresses".into(),
             ));
@@ -302,20 +598,65 @@ fn validate_links(
                 )));
             }
         }
-        roles.push(key.command);
-        if let Some((role, _)) = status {
-            roles.push(role);
-        }
-        if let Some((role, _)) = led {
-            roles.push(role);
-        }
     }
-    if roles.len() != links.len() {
+    if scope.changed_roles.len() != links.len() {
         return Err(ImageError::Scope(
             "Requested links include an unsupported button object".into(),
         ));
     }
-    Ok(roles)
+    Ok(scope)
+}
+
+fn led_mode_change(
+    profile: &Profile,
+    button: u8,
+    role: LedRole,
+    before: u8,
+    program_led_modes: bool,
+) -> Result<Option<ParameterChange>, ImageError> {
+    let address = profile.parameter_start + role.parameter_base as u16;
+    match before & LED_FUNCTION_MASK {
+        LED_EXTERNAL_OBJECT => Ok(None),
+        LED_INACTIVE | LED_INTERNAL_OBJECT | LED_BUTTON_ACTIVATION if program_led_modes => {
+            // ETS numbers bits from the most significant end. This four-bit
+            // field at BitOffset 4 occupies the low nibble.
+            Ok(Some(ParameterChange {
+                asap: role.object.asap,
+                address,
+                before,
+                after: (before & !LED_FUNCTION_MASK) | LED_EXTERNAL_OBJECT,
+            }))
+        }
+        LED_INACTIVE | LED_INTERNAL_OBJECT | LED_BUTTON_ACTIVATION => {
+            Err(ImageError::Scope(format!(
+                "Button {button} LED is not configured to use an external object. Use --configure-status-leds to include the mode change"
+            )))
+        }
+        _ => Err(ImageError::Scope(format!(
+            "Button {button} LED uses an unsupported mode in parameter 0x{address:04x}: 0x{before:02x}"
+        ))),
+    }
+}
+
+fn observed_group(
+    observed: &DecodedTables,
+    object_table: &[u8],
+    role: ObjectRole,
+) -> Result<u16, ImageError> {
+    let mut rows = observed
+        .associations
+        .iter()
+        .filter(|row| row.asap == role.asap);
+    if let Some(row) = rows.next()
+        && rows.next().is_none()
+        && descriptor_config(object_table, role)? & CONFIG_COMMUNICATION != 0
+    {
+        return Ok(row.group_address);
+    }
+    Err(ImageError::Scope(format!(
+        "Expected one active current association for ASAP {}",
+        role.asap
+    )))
 }
 
 fn group_object_image(
@@ -357,18 +698,7 @@ fn apply_communication_flags(
     let mut changes = Vec::new();
     for role in roles {
         let offset = HEADER_SIZE + DESCRIPTOR_SIZE * usize::from(role.asap);
-        let pointer = u16::from_be_bytes([image[offset], image[offset + 1]]);
-        let config = image[offset + 2];
-        let type_code = image[offset + 3];
-        if pointer != role.data_pointer
-            || type_code != ONE_BIT_TYPE
-            || config & ROLE_FLAGS != role.flags
-        {
-            return Err(ImageError::Scope(format!(
-                "ASAP {} descriptor does not match its configured 1-bit role (pointer 0x{pointer:04x}, CONFIG 0x{config:02x}, TYPE 0x{type_code:02x})",
-                role.asap
-            )));
-        }
+        let config = descriptor_config(image, *role)?;
         let updated = config | CONFIG_COMMUNICATION;
         if updated != config {
             image[offset + 2] = updated;
@@ -383,9 +713,44 @@ fn apply_communication_flags(
     Ok(changes)
 }
 
+fn descriptor_config(image: &[u8], role: ObjectRole) -> Result<u8, ImageError> {
+    let offset = HEADER_SIZE + DESCRIPTOR_SIZE * usize::from(role.asap);
+    let pointer = u16::from_be_bytes([image[offset], image[offset + 1]]);
+    let config = image[offset + 2];
+    let type_code = image[offset + 3];
+    if pointer != role.data_pointer
+        || type_code != ONE_BIT_TYPE
+        || config & ROLE_FLAGS != role.flags
+    {
+        return Err(ImageError::Scope(format!(
+            "ASAP {} descriptor does not match its configured 1-bit role (pointer 0x{pointer:04x}, CONFIG 0x{config:02x}, TYPE 0x{type_code:02x})",
+            role.asap
+        )));
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare(
+        profile: &Profile,
+        baseline: &Baseline<'_>,
+        expected_ia: u16,
+        links: &[NewLink],
+        unavailable_groups: &BTreeSet<u16>,
+    ) -> Result<DownloadImages, ImageError> {
+        super::prepare(
+            profile,
+            baseline,
+            expected_ia,
+            links,
+            unavailable_groups,
+            false,
+            None,
+        )
+    }
 
     const GROUP_OBJECT_TABLE_SIZE: usize = 464;
     const GROUP_OBJECT_ACTIVE_SIZE: usize = 463;
@@ -398,6 +763,7 @@ mod tests {
             let offset = 202 + i * 48;
             bytes[offset + 3] = 29;
             bytes[offset + 20] = 2;
+            bytes[442 + i * 10] = 0x31;
             i += 1;
         }
         bytes
@@ -422,7 +788,13 @@ mod tests {
         data[..HEADER_SIZE].copy_from_slice(&[0x73, 0x07, 0x00]);
         let roles = LOWER_KEYS
             .iter()
-            .flat_map(|key| [Some(key.command), key.feedback, key.led])
+            .flat_map(|key| {
+                [
+                    Some(key.command),
+                    key.feedback,
+                    key.led.map(|led| led.object),
+                ]
+            })
             .flatten();
         for role in roles {
             let offset = HEADER_SIZE + DESCRIPTOR_SIZE * usize::from(role.asap);
@@ -686,6 +1058,255 @@ mod tests {
         );
     }
 
+    const RETROFIT_ADDRESSES: [u8; 17] = [
+        8, 0x12, 0x34, 1, 0, 2, 0, 2, 0x10, 2, 0x20, 2, 0x30, 3, 0, 3, 0x10,
+    ];
+    const RETROFIT_ASSOCIATIONS: [u8; 17] =
+        [8, 1, 40, 2, 50, 3, 51, 4, 60, 5, 61, 6, 70, 7, 71, 5, 98];
+
+    fn retrofit_objects() -> [u8; GROUP_OBJECT_TABLE_SIZE] {
+        let mut objects = object_image();
+        for asap in [40, 50, 51, 60, 61, 70, 71, 98] {
+            objects[5 + 4 * asap] |= CONFIG_COMMUNICATION;
+        }
+        objects
+    }
+
+    fn retrofit_baseline(objects: &[u8]) -> Baseline<'_> {
+        Baseline {
+            address_table: &RETROFIT_ADDRESSES,
+            association_table: &RETROFIT_ASSOCIATIONS,
+            ..baseline(objects)
+        }
+    }
+
+    #[test]
+    fn diagnostic_reads_low_nibble_mode_colors_lock_and_active_associations() {
+        let mut objects = retrofit_objects();
+        objects[5 + 4 * 108] |= CONFIG_COMMUNICATION;
+        let mut parameters = PARAMETERS;
+        let raw_led = [0x11, 0, 2, 1, 0, 1, 2, 0, 0, 0xa6];
+        parameters[462..472].copy_from_slice(&raw_led);
+        parameters[570..573].copy_from_slice(&[0x04, 1, 2]);
+        let before = Baseline {
+            association_table: &[2, 5, 98, 1, 108],
+            parameters: &parameters,
+            ..retrofit_baseline(&objects)
+        };
+        let report = status_led_diagnostics(&EIGHT_FOLD, &before, 0x1234).unwrap();
+        let led = report
+            .leds
+            .iter()
+            .find(|led| led.object.asap == 98)
+            .unwrap();
+        assert_eq!(led.raw_block, raw_led);
+        assert_eq!(led.mode.address, 0x479e);
+        assert_eq!(led.mode.value, 0x11);
+        assert_eq!(led.function, "external_object");
+        assert_eq!(led.on_color.address, 0x47a0);
+        assert_eq!(led.on_color_name, "green");
+        assert_eq!(led.off_color_name, "red");
+        assert_eq!(led.priority.value, 1);
+        assert_eq!(led.object.group_addresses, [0x0230]);
+        assert!(led.object.communication_enabled);
+        assert_eq!(report.led_lock.address, 0x480b);
+        assert_eq!(report.led_lock_object.group_addresses, [0x0100]);
+        assert_eq!(report.orientation_mode.address, 0x480c);
+        assert!(report.request_led_status_on_power_return);
+    }
+
+    #[test]
+    fn retrofits_three_leds_with_one_new_feedback_group_and_two_existing_feedback_groups() {
+        let objects = retrofit_objects();
+        let links = [
+            NewLink {
+                asap: 97,
+                group_address: 0x0210,
+            },
+            NewLink {
+                asap: 99,
+                group_address: 0x0310,
+            },
+            NewLink {
+                asap: 96,
+                group_address: 0x0101,
+            },
+            NewLink {
+                asap: 41,
+                group_address: 0x0101,
+            },
+        ];
+        let images = prepare(
+            &EIGHT_FOLD,
+            &retrofit_baseline(&objects),
+            0x1234,
+            &links,
+            &BTreeSet::from([0x0210, 0x0310]),
+        )
+        .unwrap();
+        assert_eq!(images.address_count, [9]);
+        assert_eq!(
+            images.address_entries,
+            [1, 0, 1, 1, 2, 0, 2, 0x10, 2, 0x20, 2, 0x30, 3, 0, 3, 0x10]
+        );
+        assert_eq!(
+            images.association_table,
+            [
+                12, 1, 40, 2, 41, 3, 50, 4, 51, 5, 60, 6, 61, 7, 70, 8, 71, 2, 96, 4, 97, 6, 98, 8,
+                99
+            ]
+        );
+        let actual_changes: Vec<_> = images
+            .flag_changes
+            .iter()
+            .map(|change| (change.asap, change.address, change.before, change.after))
+            .collect();
+        assert_eq!(
+            actual_changes,
+            [
+                (41, 0x44a9, 0xd3, 0xd7),
+                (96, 0x4585, 0xd3, 0xd7),
+                (97, 0x4589, 0xd3, 0xd7),
+                (99, 0x4591, 0xd3, 0xd7),
+            ]
+        );
+        let mut expected = objects;
+        for (_, address, _, after) in actual_changes {
+            expected[usize::from(address - 0x4400)] = after;
+        }
+        assert_eq!(
+            images.group_object_table,
+            expected[..GROUP_OBJECT_ACTIVE_SIZE]
+        );
+        assert!(images.parameter_changes.is_empty());
+    }
+
+    #[test]
+    fn led_mode_programming_requires_consent_and_reports_only_selected_mode_octets() {
+        let objects = retrofit_objects();
+        let mut parameters = PARAMETERS;
+        parameters[442..446].copy_from_slice(&[0x74, 0x52, 0x02, 0x01]);
+        parameters[452..456].copy_from_slice(&[0xa2, 0x60, 0x01, 0x00]);
+        parameters[462] = 0x71;
+        parameters[472..476].copy_from_slice(&[0x10, 0x72, 0x02, 0x00]);
+        let before = Baseline {
+            parameters: &parameters,
+            ..retrofit_baseline(&objects)
+        };
+        let links = [
+            NewLink {
+                asap: 41,
+                group_address: 0x0101,
+            },
+            NewLink {
+                asap: 96,
+                group_address: 0x0101,
+            },
+            NewLink {
+                asap: 97,
+                group_address: 0x0210,
+            },
+            NewLink {
+                asap: 99,
+                group_address: 0x0310,
+            },
+        ];
+        let unavailable = BTreeSet::from([0x0210, 0x0310]);
+        let refusal = prepare(&EIGHT_FOLD, &before, 0x1234, &links, &unavailable).unwrap_err();
+        assert!(refusal.to_string().contains("--configure-status-leds"));
+        let images = super::prepare(
+            &EIGHT_FOLD,
+            &before,
+            0x1234,
+            &links,
+            &unavailable,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            images.parameter_changes,
+            [
+                ParameterChange {
+                    asap: 96,
+                    address: 0x478a,
+                    before: 0x74,
+                    after: 0x71
+                },
+                ParameterChange {
+                    asap: 97,
+                    address: 0x4794,
+                    before: 0xa2,
+                    after: 0xa1
+                },
+                ParameterChange {
+                    asap: 99,
+                    address: 0x47a8,
+                    before: 0x10,
+                    after: 0x11
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_led_reuse_when_its_feedback_or_live_role_is_unproven() {
+        let objects = retrofit_objects();
+        let before = retrofit_baseline(&objects);
+        let intended = NewLink {
+            asap: 97,
+            group_address: 0x0210,
+        };
+        let plan = |before: &Baseline<'_>, link| {
+            prepare(&EIGHT_FOLD, before, 0x1234, &[link], &BTreeSet::new())
+        };
+        assert!(
+            plan(
+                &before,
+                NewLink {
+                    group_address: 0x0310,
+                    ..intended
+                }
+            )
+            .is_err()
+        );
+
+        for association_table in [
+            &[1, 2, 50][..],
+            &[3, 2, 50, 3, 51, 5, 51][..],
+            &[1, 3, 51][..],
+        ] {
+            let altered = Baseline {
+                association_table,
+                ..before
+            };
+            assert!(plan(&altered, intended).is_err());
+        }
+        let mut disabled = objects;
+        disabled[5 + 4 * 51] &= !CONFIG_COMMUNICATION;
+        let altered = Baseline {
+            group_object_table: &disabled,
+            ..before
+        };
+        assert!(plan(&altered, intended).is_err());
+
+        let mut wrong_led = objects;
+        wrong_led[4 + 4 * 97] ^= 1;
+        let altered = Baseline {
+            group_object_table: &wrong_led,
+            ..before
+        };
+        assert!(plan(&altered, intended).is_err());
+
+        let mut internal_led = PARAMETERS;
+        internal_led[452] = 0x12;
+        let altered = Baseline {
+            parameters: &internal_led,
+            ..before
+        };
+        assert!(plan(&altered, intended).is_err());
+    }
+
     const FOUR_FOLD_COMMAND: NewLink = NewLink {
         asap: 20,
         group_address: 0x0100,
@@ -742,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn four_fold_refuses_feedback_led_and_mismatched_live_mode_or_descriptor() {
+    fn four_fold_refuses_out_of_scope_links_and_mismatched_button_roles() {
         let objects = four_fold_objects();
         let before = Baseline {
             group_object_table: &objects,
@@ -780,5 +1401,248 @@ mod tests {
             ..before
         };
         assert!(prepare_four_fold(&already_linked, &[FOUR_FOLD_COMMAND]).is_err());
+    }
+
+    #[test]
+    fn four_fold_retrofits_external_status_without_changing_switch_or_feedback() {
+        let mut objects = four_fold_objects();
+        objects[85] |= CONFIG_COMMUNICATION;
+        objects[89] |= CONFIG_COMMUNICATION;
+        let mut parameters = FOUR_FOLD_PARAMETERS;
+        parameters[226] = 0xd1;
+        let before = Baseline {
+            address_table: &[3, 0x12, 0x34, 2, 1, 3, 1],
+            association_table: &[2, 1, 20, 2, 21],
+            group_object_table: &objects,
+            parameters: &parameters,
+        };
+        let link = NewLink {
+            asap: 54,
+            group_address: 0x0100,
+        };
+        let images = prepare(&FOUR_FOLD, &before, 0x1234, &[link], &BTreeSet::new()).unwrap();
+        assert_eq!(images.address_count, [4]);
+        assert_eq!(images.address_entries, [1, 0, 2, 1, 3, 1]);
+        assert_eq!(images.association_table, [3, 2, 20, 3, 21, 1, 54]);
+        assert_eq!(
+            images.flag_changes,
+            [FlagChange {
+                asap: 54,
+                address: 0x44dd,
+                before: 0xd3,
+                after: 0xd7,
+            }]
+        );
+        let mut expected = objects;
+        expected[221] = 0xd7;
+        assert_eq!(images.group_object_table, expected[..271]);
+        assert!(images.parameter_changes.is_empty());
+    }
+
+    #[test]
+    fn four_fold_external_status_requires_a_fresh_group_and_active_switch_and_led_roles() {
+        let mut objects = four_fold_objects();
+        objects[85] |= CONFIG_COMMUNICATION;
+        let mut parameters = FOUR_FOLD_PARAMETERS;
+        parameters[226] = 0x01;
+        let before = Baseline {
+            address_table: &[3, 0x12, 0x34, 2, 1, 3, 1],
+            association_table: &[2, 1, 20, 2, 21],
+            group_object_table: &objects,
+            parameters: &parameters,
+        };
+        let link = NewLink {
+            asap: 54,
+            group_address: 0x0100,
+        };
+        let plan = |before: &Baseline<'_>, link| {
+            prepare(&FOUR_FOLD, before, 0x1234, &[link], &BTreeSet::new())
+        };
+        assert!(
+            plan(
+                &before,
+                NewLink {
+                    group_address: 0x0301,
+                    ..link
+                }
+            )
+            .is_err()
+        );
+        let unavailable = BTreeSet::from([link.group_address]);
+        assert!(prepare(&FOUR_FOLD, &before, 0x1234, &[link], &unavailable).is_err());
+
+        let missing_command = Baseline {
+            association_table: &[1, 2, 21],
+            ..before
+        };
+        assert!(plan(&missing_command, link).is_err());
+        let disabled_objects = four_fold_objects();
+        let inactive_command = Baseline {
+            group_object_table: &disabled_objects,
+            ..before
+        };
+        assert!(plan(&inactive_command, link).is_err());
+
+        let mut inactive_led_parameters = parameters;
+        inactive_led_parameters[226] = 0x04;
+        let wrong_mode = Baseline {
+            parameters: &inactive_led_parameters,
+            ..before
+        };
+        assert!(plan(&wrong_mode, link).is_err());
+        let permitted = super::prepare(
+            &FOUR_FOLD,
+            &wrong_mode,
+            0x1234,
+            &[link],
+            &BTreeSet::new(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            permitted.parameter_changes,
+            [ParameterChange {
+                asap: 54,
+                address: 0x45f2,
+                before: 0x04,
+                after: 0x01
+            }]
+        );
+
+        let mut unknown_parameters = parameters;
+        unknown_parameters[226] = 0x03;
+        let unknown = Baseline {
+            parameters: &unknown_parameters,
+            ..before
+        };
+        let refusal = super::prepare(
+            &FOUR_FOLD,
+            &unknown,
+            0x1234,
+            &[link],
+            &BTreeSet::new(),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(refusal.to_string().contains("unsupported mode"));
+    }
+
+    const REPLACEMENT_DESTINATION: NewLink = NewLink {
+        asap: 54,
+        group_address: 0x0100,
+    };
+    const REPLACEMENT_OLD: u16 = 0x0301;
+
+    #[test]
+    fn four_fold_replaces_only_the_pinned_led_association() {
+        let mut objects = four_fold_objects();
+        for offset in [85, 89, 221] {
+            objects[offset] |= CONFIG_COMMUNICATION;
+        }
+        let mut parameters = FOUR_FOLD_PARAMETERS;
+        parameters[226] = 0xd1;
+        let before = Baseline {
+            address_table: &[3, 0x12, 0x34, 2, 1, 3, 1],
+            association_table: &[3, 1, 20, 2, 21, 2, 54],
+            group_object_table: &objects,
+            parameters: &parameters,
+        };
+        let images = super::prepare(
+            &FOUR_FOLD,
+            &before,
+            0x1234,
+            &[REPLACEMENT_DESTINATION],
+            &BTreeSet::from([REPLACEMENT_OLD]),
+            false,
+            Some(REPLACEMENT_OLD),
+        )
+        .unwrap();
+        assert_eq!(images.address_count, [4]);
+        assert_eq!(images.address_entries, [1, 0, 2, 1, 3, 1]);
+        assert_eq!(images.association_table, [3, 2, 20, 3, 21, 1, 54]);
+        assert_eq!(images.group_object_table, objects[..271]);
+        assert!(images.flag_changes.is_empty());
+        assert!(images.parameter_changes.is_empty());
+        assert_eq!(
+            images.replacement,
+            Some(Replacement {
+                asap: 54,
+                old_group_address: REPLACEMENT_OLD,
+                new_group_address: REPLACEMENT_DESTINATION.group_address,
+            })
+        );
+    }
+
+    #[test]
+    fn four_fold_refuses_unpinned_ambiguous_or_occupied_led_replacement() {
+        let mut objects = four_fold_objects();
+        objects[85] |= CONFIG_COMMUNICATION;
+        objects[221] |= CONFIG_COMMUNICATION;
+        let mut parameters = FOUR_FOLD_PARAMETERS;
+        parameters[226] = 0x01;
+        let before = Baseline {
+            address_table: &[3, 0x12, 0x34, 2, 1, 3, 1],
+            association_table: &[2, 1, 20, 2, 54],
+            group_object_table: &objects,
+            parameters: &parameters,
+        };
+        let plan = |before: &Baseline<'_>, expected, links: &[NewLink]| {
+            super::prepare(
+                &FOUR_FOLD,
+                before,
+                0x1234,
+                links,
+                &BTreeSet::new(),
+                false,
+                Some(expected),
+            )
+        };
+        let links = [REPLACEMENT_DESTINATION];
+        assert!(prepare(&FOUR_FOLD, &before, 0x1234, &links, &BTreeSet::new()).is_err());
+        assert!(
+            plan(&before, 0x0201, &links)
+                .unwrap_err()
+                .to_string()
+                .contains("expected")
+        );
+        for association_table in [
+            &[3, 1, 20, 1, 54, 2, 54][..],
+            &[1, 2, 54][..],
+            &[1, 1, 20][..],
+        ] {
+            let altered = Baseline {
+                association_table,
+                ..before
+            };
+            assert!(plan(&altered, REPLACEMENT_OLD, &links).is_err());
+        }
+        assert!(
+            plan(
+                &before,
+                REPLACEMENT_OLD,
+                &[NewLink {
+                    group_address: 0x0201,
+                    ..REPLACEMENT_DESTINATION
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            plan(
+                &before,
+                REPLACEMENT_OLD,
+                &[FOUR_FOLD_COMMAND, REPLACEMENT_DESTINATION]
+            )
+            .is_err()
+        );
+        let mut inactive = objects;
+        inactive[221] &= !CONFIG_COMMUNICATION;
+        let altered = Baseline {
+            group_object_table: &inactive,
+            ..before
+        };
+        assert!(plan(&altered, REPLACEMENT_OLD, &links).is_err());
     }
 }
