@@ -157,6 +157,8 @@ Run `download-system7-links` to preview the change on a plain TP1 line. The comm
 
 | Product and application | Button | Supported object links |
 | --- | --- | --- |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 3, second row left | Switch 20 only |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 4, second row right | Switch 30 only |
 | MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 5, third row left | Switch 40, optional feedback 41 and status LED 96 |
 | MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 6, third row right | Switch 50, feedback 51, optional status LED 97 |
 | MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 7, bottom left | Switch 60, feedback 61, optional status LED 98 |
@@ -172,7 +174,11 @@ Use `read-system7-leds` with the device address, gateway and tunnel address to i
 Use `--configure-status-leds` to include an external-mode change for the LEDs listed in `--link`. The preview lists the exact parameter bytes that would change. Color, blinking, and priority settings retain their current values. To replace an existing link on four-button object 54, supply the exact current group with `--replace-status-led-from` and a fresh group with `--link`. The device must report a single active association for the LED at the expected old address.
 
 ```sh
-# Eight-button keypad example
+# Read current LED settings and links
+cargo run --locked -- read-system7-leds 1.1.20 \
+  --gateway 192.0.2.10:3671 --tunnel-address 1.1.4
+
+# Eight-button keypad switch, feedback, and LED example
 cargo run --locked -- download-system7-links 1.1.20 \
   --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
   --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22

@@ -219,7 +219,23 @@ const fn external_led(asap: u8, data_pointer: u16, parameter_base: usize) -> Led
     }
 }
 
-const LOWER_KEYS: [KeyProfile; 4] = [
+const EIGHT_FOLD_KEYS: [KeyProfile; 6] = [
+    KeyProfile {
+        number: 3,
+        parameter_base: 106,
+        command: switch(20, 0x077c),
+        feedback: None,
+        feedback_required: false,
+        led: None,
+    },
+    KeyProfile {
+        number: 4,
+        parameter_base: 154,
+        command: switch(30, 0x0780),
+        feedback: None,
+        feedback_required: false,
+        led: None,
+    },
     KeyProfile {
         number: 5,
         parameter_base: 202,
@@ -262,7 +278,7 @@ pub(crate) const EIGHT_FOLD: Profile = Profile {
     led_lock_offset: 571,
     led_lock_asap: 108,
     object_count: 115,
-    keys: &LOWER_KEYS,
+    keys: &EIGHT_FOLD_KEYS,
 };
 const FOUR_FOLD_STATUS_LED: LedRole = external_led(54, 0x07e6, 226);
 pub(crate) const FOUR_FOLD: Profile = Profile {
@@ -759,13 +775,16 @@ mod tests {
     const PARAMETERS: [u8; 586] = {
         let mut bytes = [0; 586];
         let mut i = 0;
-        while i < 4 {
-            let offset = 202 + i * 48;
+        while i < 6 {
+            let offset = 106 + i * 48;
             bytes[offset + 3] = 29;
             bytes[offset + 20] = 2;
-            bytes[442 + i * 10] = 0x31;
             i += 1;
         }
+        bytes[442] = 0x31;
+        bytes[452] = 0x31;
+        bytes[462] = 0x31;
+        bytes[472] = 0x31;
         bytes
     };
     const DESIRED: [NewLink; 3] = [
@@ -786,7 +805,7 @@ mod tests {
     fn object_image() -> [u8; GROUP_OBJECT_TABLE_SIZE] {
         let mut data = [0xa9; GROUP_OBJECT_TABLE_SIZE];
         data[..HEADER_SIZE].copy_from_slice(&[0x73, 0x07, 0x00]);
-        let roles = LOWER_KEYS
+        let roles = EIGHT_FOLD_KEYS
             .iter()
             .flat_map(|key| {
                 [
@@ -1077,6 +1096,105 @@ mod tests {
             address_table: &RETROFIT_ADDRESSES,
             association_table: &RETROFIT_ASSOCIATIONS,
             ..baseline(objects)
+        }
+    }
+
+    const SECOND_ROW_SWITCHES: [NewLink; 2] = [
+        NewLink {
+            asap: 20,
+            group_address: 0x0400,
+        },
+        NewLink {
+            asap: 30,
+            group_address: 0x0401,
+        },
+    ];
+
+    #[test]
+    fn eight_fold_second_row_adds_only_the_two_switch_commands() {
+        let mut objects = retrofit_objects();
+        objects[379..387].copy_from_slice(&[0x08, 0xaa, 0xd3, 0, 0x08, 0xab, 0xd3, 0]);
+        let images = prepare(
+            &EIGHT_FOLD,
+            &retrofit_baseline(&objects),
+            0x1234,
+            &SECOND_ROW_SWITCHES,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(images.address_count, [10]);
+        assert_eq!(
+            images.association_table,
+            [
+                10, 8, 20, 9, 30, 1, 40, 2, 50, 3, 51, 4, 60, 5, 61, 6, 70, 7, 71, 5, 98
+            ]
+        );
+        assert_eq!(
+            images.flag_changes,
+            [
+                FlagChange {
+                    asap: 20,
+                    address: 0x4455,
+                    before: 0x43,
+                    after: 0x47
+                },
+                FlagChange {
+                    asap: 30,
+                    address: 0x447d,
+                    before: 0x43,
+                    after: 0x47
+                },
+            ]
+        );
+        objects[85] = 0x47;
+        objects[125] = 0x47;
+        assert_eq!(
+            images.group_object_table,
+            objects[..GROUP_OBJECT_ACTIVE_SIZE]
+        );
+        assert!(images.parameter_changes.is_empty());
+    }
+
+    #[test]
+    fn eight_fold_second_row_requires_independent_toggle_and_rejects_other_objects() {
+        let objects = retrofit_objects();
+        let before = retrofit_baseline(&objects);
+        for offset in [106 + 3, 154 + 20] {
+            let mut parameters = PARAMETERS;
+            parameters[offset] ^= 1;
+            let altered = Baseline {
+                parameters: &parameters,
+                ..before
+            };
+            assert!(
+                prepare(
+                    &EIGHT_FOLD,
+                    &altered,
+                    0x1234,
+                    &SECOND_ROW_SWITCHES,
+                    &BTreeSet::new()
+                )
+                .is_err()
+            );
+        }
+        for asap in [21, 31, 94, 95] {
+            let outside_scope = [
+                SECOND_ROW_SWITCHES[0],
+                NewLink {
+                    asap,
+                    group_address: 0x0402,
+                },
+            ];
+            assert!(
+                prepare(
+                    &EIGHT_FOLD,
+                    &before,
+                    0x1234,
+                    &outside_scope,
+                    &BTreeSet::new()
+                )
+                .is_err()
+            );
         }
     }
 
