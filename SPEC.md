@@ -6,7 +6,7 @@ The application is used to plan, document, diagnose and program a KNX installati
 
 ## Product scope and reference version
 
-**ETS6 Professional 6.4.1, build 8718**, including features introduced in 6.4, is the reference for functional coverage. The goal is a standalone tool for the entire installation lifecycle. The interface organizes work around rooms, functions and devices. Address management and technical details are available in the Expert view, leaving the main workspace focused on day-to-day tasks. Project files, versions, backups and collaboration all use the native project model. [ETS6 6.4.1](https://support.knx.org/hc/en-us/articles/34417568010002-ETS-v6-4-1) · [ETS6 6.4.0](https://support.knx.org/hc/en-us/articles/31061986226450-ETS-v6-4-0)
+**ETS6 Professional 6.4.1, build 8718**, including features introduced in 6.4, is the reference for functional coverage. The goal is a standalone tool for the entire installation lifecycle. The interface organizes work around rooms, functions and devices. Address management and technical details are available in the Expert view, leaving the main workspace focused on day-to-day tasks. Editing, versioning, backups and collaboration use the native project model. One-way migration from an ETS project export provides a starting point for existing installations. [ETS6 6.4.1](https://support.knx.org/hc/en-us/articles/34417568010002-ETS-v6-4-1) · [ETS6 6.4.0](https://support.knx.org/hc/en-us/articles/31061986226450-ETS-v6-4-0) · [ETS project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export)
 
 The scope covers the core ETS Professional workflows and the tasks supported by general-purpose KNX apps. Device-specific DCA and plug-in workflows are tracked by manufacturer, product, application program version and operation. Dedicated profile adapters use documented manufacturer or KNX interfaces. Where an interface is still undocumented or unclear, the corresponding device capability remains open and cannot be released. [ETS apps](https://support.knx.org/hc/en-us/articles/360018452500-ETS-Apps-overview) · [KNX app principles](https://support.knx.org/hc/en-us/articles/360000047899-App-principles) · [Plug-in types](https://support.knx.org/hc/en-us/articles/360022152099-Plug-ins)
 
@@ -16,7 +16,7 @@ The scope covers the core ETS Professional workflows and the tasks supported by 
 | --- | --- | --- |
 | P01 | Project management | Create, copy, save as a template, search, sort and filter projects. Support metadata, comments, attachments, renaming and recovery. Open a complete native backup in a second local profile. [Dashboard](https://support.knx.org/hc/en-us/articles/360018502399-Dashboard-overview) · [Attachments](https://support.knx.org/hc/en-us/articles/360018506379-Attachments) |
 | P02 | Workspace | Support multiple projects, room, topology, device and group views, saved search filters and columns, multiple selection, contextual actions, undo and redo. Reopen two saved views and verify that a bulk operation can be undone. [Panels](https://support.knx.org/hc/en-us/articles/360021515559-Panels-overview) · [Workspaces](https://support.knx.org/hc/en-us/articles/360007577579-Workspaces-Container) · [Menu functions](https://support.knx.org/hc/en-us/articles/360022054139-Menu-bar-Detailed) |
-| P03 | Versions and collaboration | Support named versions, automatic backups, milestones, technical and editorial diffs, distinct user permissions, shared native projects and an audit log. Split out a line or room as a subproject with a common base, then merge it back through a controlled workflow. [Archive](https://support.knx.org/hc/en-us/articles/360019850580-Project-archive) · [Project comparison](https://support.knx.org/hc/en-us/articles/5281726647954-Project-comparison) · [Split & Merge](https://support.knx.org/hc/en-us/articles/360022116820-Split-Merge) |
+| P03 | Versions and collaboration | Support named versions, automatic backups, milestones, technical and editorial diffs, distinct user permissions, shared native projects and an audit log. Compare native records by stable ID. Verify that two independent edits merge against a common base, that same-field changes report a conflict, and that concurrent edits resulting in invalid references stop the merge. Split out a line or room as a subproject, then merge it back through a controlled workflow. [Archive](https://support.knx.org/hc/en-us/articles/360019850580-Project-archive) · [Project comparison](https://support.knx.org/hc/en-us/articles/5281726647954-Project-comparison) · [Split & Merge](https://support.knx.org/hc/en-us/articles/360022116820-Split-Merge) |
 | P04 | Buildings and floor plans | Create buildings, floors, dwelling units, rooms, distribution boards, trades and distributed functions. Trace where devices are installed and what they control as separate relationships in a floor plan and in a list. [Building structure](https://support.knx.org/hc/en-us/articles/360021517659-Buildings-panel) |
 | P05 | Topology and power | Plan the backbone, areas, lines, segments, TP, IP, RF, PL and KNX IoT media, couplers, segment couplers, repeaters, power supplies, estimated load and address capacity. Park, assign or move individual addresses and show the effects on dependent lines. [Topology](https://support.knx.org/hc/en-us/articles/360022048579-Topology-panel-Detailed) |
 | P06 | Group addresses and DPTs | Manage 16-bit addresses in two-level, three-level and free-level notation. Support named ranges, reservations, DPTs, descriptions, central functions, bulk linking and renumbering with a preview. Detect DPT and length conflicts. Show read and write support for each DPT. [Group addresses](https://support.knx.org/hc/en-us/articles/360007690479-Group-Address-panel) · [Address styles](https://support.knx.org/hc/en-us/articles/360022260579-Group-Address-Style) |
@@ -38,10 +38,11 @@ The scope covers the core ETS Professional workflows and the tasks supported by 
 | P22 | KNX IoT and test installations | Represent the KNX IoT Point API and product profiles for IP-based devices in the topology. Test discovery, diagnostics and configuration on a documented IoT device. Use protocol simulators and existing virtual KNX installations as reproducible development targets. [KNX development and IoT](https://support.knx.org/hc/en-us/articles/4402060394770-KNX-Development-including-IoT-the-full-picture) |
 | P23 | Home Assistant and existing installations | Import the KNX inventory from local HA configuration, registry data and separate bus observations. Record the source, role, DPT certainty and scope for each binding. Test real HA bindings in both directions and retain any technical ambiguities. [Home Assistant KNX](https://www.home-assistant.io/integrations/knx/) |
 | P24 | Platforms, security and operations | Run the local service and use native projects on macOS, Windows, Linux and ARM64. Verify browser operation, separate write permissions, encrypted secrets, updates, error reporting, a sanitized support bundle and reproducible system tests. |
+| P25 | ETS project migration | Convert an unprotected `.knxproj` export into a new native YAML project. On a representative export, check project metadata, group addresses and declared DPTs, topology, installed device references, links to communication objects and available room metadata against the source. Verify that unresolved records are reported, the resulting project validates, the source remains intact, and an occupied output path is refused. Test the CLI and local browser download and compare their native project data. [KNX project schema](https://support.knx.org/hc/nl/article_attachments/17389755651474) · [ETS project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export) |
 
 ### Demonstrating completeness
 
-For each catalog entry, the release matrix records the target, platform, supported medium, security mode, product and application program version, acceptance test and result. The project view distinguishes **planned**, **simulator-tested**, **tested on real hardware** and **released**. Hardware operations are released per supported combination. Overall acceptance requires an end-to-end test from installation setup, planning, reading and downloading through diagnostics, backup and handover. It also covers distinct device classes, a multi-line setup, a Secure installation, an interrupted download and concurrent editing.
+For each catalog entry (P01–P25), the release matrix records the target, platform, supported medium, security mode, product and application program version, acceptance test and result. The project view distinguishes **planned**, **simulator-tested**, **tested on real hardware** and **released**. Hardware operations are released per supported combination. Overall acceptance requires an end-to-end test from installation setup, planning, reading and downloading through diagnostics, backup and handover. It also covers distinct device classes, a multi-line setup, a Secure installation, an interrupted download, concurrent editing, and one-way migration of a representative ETS export.
 
 A product version may claim full functional coverage once the matrix contains evidence for every core workflow. Report device and manufacturer coverage separately for the combinations that have actually been tested. Keep the baseline versioned so new features and protocol revisions can be added as reviewable changes.
 
@@ -49,9 +50,15 @@ The [README](README.md#what-works-today) lists the available features and how th
 
 ## Native project format and getting started
 
-A project starts with an empty native project directory. Add devices and links through bus inventory, targeted readout, manual planning and optional import of Home Assistant bindings. The product uses its own format exclusively for project files, backups and version history. Manufacturer product data is an independent source for device profiles, for example through suitable `.knxprod` packages obtained from the manufacturer. [KNX product data](https://support.knx.org/hc/en-us/articles/360022205039-Import-Add-products) · [KNX application programs](https://support.knx.org/hc/en-us/articles/4557435461650-Create-an-application-program)
+A project can start from scratch or from a migrated ETS project. Add devices and links through bus inventory, targeted readout, manual planning and optional import of Home Assistant bindings. Editing, backups and version history use native YAML. Manufacturer product data is an independent source for device profiles. The `inspect-catalog` CLI command reads metadata from a `.knxprod` package for review. [KNX product data](https://support.knx.org/hc/en-us/articles/360022205039-Import-Add-products) · [KNX application programs](https://support.knx.org/hc/en-us/articles/4557435461650-Create-an-application-program)
 
 The application runs locally on the home network. Users can open, edit, validate and back up a project while disconnected from the bus. The interface and CLI share the same project model and validation rules.
+
+### One-way migration from ETS
+
+The initial migration accepts unprotected `.knxproj` exports. It reads project metadata, group addresses and their declared DPTs, topology, installed device references, communication objects linked to group addresses and room metadata present in the export. The import report records coverage and unresolved references. Both the `import-ets` command and the browser conversion produce a separate YAML project for continued editing. [KNX project schema](https://support.knx.org/hc/nl/article_attachments/17389755651474) · [Migration commands](README.md#import-an-ets-project)
+
+Treat imported records as evidence of the saved ETS project. Establish current device state through separate readback. Product and application references identify the source profile. Device parameter work, verified application downloads and KNX Secure configuration have their own acceptance criteria under P10, P13 and P16.
 
 ## Project model
 
@@ -79,23 +86,23 @@ This excerpt shows a possible YAML structure with example addresses and entities
 schema_version: 1
 name: Example installation
 group_addresses:
-  - id: wohnzimmer-deckenlicht-befehl
+  - id: living-room-ceiling-light-command
     address: "8/1/10"
     name: Ceiling light command
     dpt: "1.001"
-  - id: wohnzimmer-deckenlicht-status
+  - id: living-room-ceiling-light-state
     address: "8/1/11"
     name: Ceiling light state
     dpt: "1.001"
 home_assistant_bindings:
-  - entity_id: light.wohnzimmer_decke
+  - entity_id: light.living_room_ceiling
     command:
-      group_address_id: wohnzimmer-deckenlicht-befehl
+      group_address_id: living-room-ceiling-light-command
       actions:
         "0": light.turn_off
         "1": light.turn_on
     state:
-      group_address_id: wohnzimmer-deckenlicht-status
+      group_address_id: living-room-ceiling-light-state
       respond_to_read: true
 ```
 
@@ -178,7 +185,7 @@ Local single-user mode uses loopback. For home-network access, the service check
 
 | Phase | Acceptance criteria |
 | --- | --- |
-| 1 · Native project and bus monitor | Create an empty project, edit its YAML and verify the same content in the browser and CLI. Connect a switch and actuator visually, verify the automatically assigned address in YAML and reuse it for another switch. Open a separate TCP tunnel, reconnect after connection loss and display telegrams with service, addresses, raw data and decoded DPT value. Reproduce unknown and malformed telegrams using a capture. |
+| 1 · Native project and bus monitor | Create an empty project and migrate a plain `.knxproj` export into a separate native file. Edit YAML and verify the same content in the browser and CLI. Connect a switch and actuator visually, verify the automatically assigned address in YAML and reuse it for another switch. Open a separate TCP tunnel, reconnect after connection loss and display telegrams with service, addresses, raw data and decoded DPT value. Reproduce unknown and malformed telegrams using a capture. |
 | 2 · Floor plan and HAOS | Create two floors, add a floor plan, place devices and loads, and trace a central actuator's links to multiple rooms in both directions. Restore the plan, image and links from the project backup. Export separate command and state bindings for a Home Assistant light. Import an entity with multiple target addresses and validate the generated configuration against the supported Home Assistant version. |
 | 3 · Device readout and project reconciliation | Read the application program version, communication object links and at least one supported parameter from a real device. Show differences against a native project. Merge two concurrent project edits based on a common revision and reproduce an overlapping conflict. |
 | 4 · Programming | Plan, write and verify a change on a specified device and application program version. Reproduce a change made in the meantime and an interrupted operation with partial success. Identify dependent couplers and tables in the plan. |
@@ -186,4 +193,4 @@ Local single-user mode uses loopback. For home-network access, the service check
 
 The service reserves a dedicated tunnel address for the live test. Historical Home Assistant project context, its current YAML configuration and actual observation windows for telegrams carry separate provenance. Import can update an existing native project file only through a separate reconciliation.
 
-The current device management implementation provides active device descriptor readout and explicit address programming by serial number. The address command first presents the plan. Applying the plan checks the identity and destination, sends a targeted write request and verifies the address by reading it back against the serial number. Full application and parameter downloads will be added as further write operations per device profile. [Address download](https://support.knx.org/hc/en-us/articles/360007474340-Download-functions) · [Line scan and descriptor](https://support.knx.org/hc/en-us/articles/360018709580-Line-Scan-detailed)
+The current device management implementation provides active device descriptor readout, optional standard property queries on plain TP1, and explicit address programming by serial number. The address command first presents the plan. Applying the plan checks the identity and destination, sends a targeted write request and verifies the address by reading it back against the serial number. Full application and parameter downloads will be added as further write operations per device profile. [Address download](https://support.knx.org/hc/en-us/articles/360007474340-Download-functions) · [Line scan and descriptor](https://support.knx.org/hc/en-us/articles/360018709580-Line-Scan-detailed)

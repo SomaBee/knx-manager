@@ -896,3 +896,155 @@ fn bounded(values: &mut BTreeMap<&str, String>, field: &str, maximum: u16) -> Re
     ensure!(value <= maximum, "ETS {field} exceeds {maximum}");
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    const METADATA: &str = r#"<KNX ToolVersion="6.4"><Project Id="P-0123">
+      <ProjectInformation Name="Example installation" GroupAddressStyle="Free" Password="ignored-metadata-secret" />
+    </Project></KNX>"#;
+    const INSTALLATION: &str = r#"<KNX><Project Id="P-0123"><Installations>
+      <Installation BCUKey="ignored-installation-secret">
+        <Topology><Area Id="P-0123-0_A-1" Address="1" Name="Home">
+          <Line Id="P-0123-0_L-1" Address="2" Name="Home floor" MediumTypeRefId="MT-0">
+            <Segment Id="P-0123-0_S-1" Number="0">
+              <DeviceInstance Id="P-0123-0_DI-1" Address="3" Name="Light controller" ProductRefId="M-0001_P-1" ToolKey="ignored-device-secret">
+                <ComObjectInstanceRefs>
+                  <ComObjectInstanceRef RefId="O-1_R-1" Text="Switch" Number="1" Links="GA-1 GA-2" DatapointType="DPST-1-1" TransmitFlag="Enabled"/>
+                  <ComObjectInstanceRef RefId="O-2_R-1"><Connectors><Receive GroupAddressRefId="P-0123-0_GA-1"/></Connectors></ComObjectInstanceRef>
+                </ComObjectInstanceRefs>
+              </DeviceInstance>
+              <DeviceInstance Id="P-0123-0_DI-2" Name="Parked"/>
+            </Segment>
+          </Line>
+        </Area></Topology>
+        <Locations><Space Id="P-0123-0_BP-1" Type="Building" Name="House">
+          <Space Id="P-0123-0_BP-2" Type="Room" Name="Living room"><DeviceInstanceRef RefId="P-0123-0_DI-1"/>
+            <Function Id="P-0123-0_F-1" Type="Light" Name="Ceiling light"><GroupAddressRef RefId="P-0123-0_GA-1" Role="switch"/></Function>
+          </Space>
+        </Space></Locations>
+        <GroupAddresses><GroupRanges><GroupRange Id="P-0123-0_GR-1" RangeStart="16384" RangeEnd="16639" Name="Lighting">
+          <GroupAddress Id="P-0123-0_GA-1" Address="16385" Name="Switch" DatapointType="DPST-1-1" Security="On" Key="ignored-group-secret"/>
+          <GroupAddress Id="P-0123-0_GA-2" Address="16386" Name="State" DatapointType="DPT-1"/>
+        </GroupRange></GroupRanges></GroupAddresses>
+      </Installation>
+    </Installations></Project></KNX>"#;
+
+    fn zip(entries: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for &(name, payload) in entries {
+            zip.start_file(name, options)?;
+            zip.write_all(payload.as_bytes())?;
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+
+    #[test]
+    fn imports_metadata_topology_groups_rooms_and_both_link_styles_without_secrets() -> Result<()> {
+        let bytes = zip(&[
+            ("P-0123/project.xml", METADATA),
+            ("P-0123/0.xml", INSTALLATION),
+            ("M-0001/Baggages/plugin.dll", "ignored"),
+        ])?;
+        let imported = read_project_bytes(&bytes)?;
+        let report = imported.report;
+        assert_eq!(report.source_group_address_style.as_deref(), Some("Free"));
+        assert_eq!(report.source_tool_version.as_deref(), Some("6.4"));
+        assert_eq!(report.group_addresses, 2);
+        assert_eq!(report.groups_with_dpt, 1);
+        assert_eq!(report.group_ranges, 1);
+        assert_eq!(report.devices, 1);
+        assert_eq!(report.parked_devices, 1);
+        assert_eq!(report.communication_objects, 2);
+        assert_eq!(report.group_links, 3);
+        assert_eq!(report.areas, 1);
+        assert_eq!(report.lines, 1);
+        assert_eq!(report.segments, 1);
+        assert_eq!(report.rooms, 1);
+        assert_eq!(report.functions, 1);
+        assert!(report.warnings.is_empty());
+
+        let serialized = serde_yaml_ng::to_string(&imported.project)?;
+        assert!(!serialized.contains("ignored-"));
+        let inventory = imported.project.home_inventory.unwrap();
+        assert_eq!(inventory.rooms[0].name, "Living room");
+        assert_eq!(inventory.registered_devices[0].individual_address, "1.2.3");
+        assert_eq!(
+            inventory.registered_objects[0]
+                .group_address_links
+                .as_ref()
+                .unwrap()[0],
+            json!({"group_address_id": "ga-4001", "role": "send"})
+        );
+        assert_eq!(
+            inventory.registered_objects[1]
+                .group_address_links
+                .as_ref()
+                .unwrap()[0],
+            json!({"group_address_id": "ga-4001", "role": "receive"})
+        );
+        assert_eq!(
+            inventory.registered_topology.unwrap()["spaces"][1]["device_ids"][0],
+            "P-0123-0_DI-1"
+        );
+        assert_eq!(
+            imported.project.group_addresses[0].dpt.as_deref(),
+            Some("1.001")
+        );
+        assert!(imported.project.group_addresses[1].dpt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnoses_password_protection_and_rejects_dtd_and_bad_archives() -> Result<()> {
+        let protected = zip(&[("P-0123.zip", "opaque")])?;
+        assert!(
+            read_project_bytes(&protected)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("password-protected")
+        );
+        let with_dtd = format!("<!DOCTYPE KNX [<!ENTITY ext SYSTEM 'file:///ignored'>]>{METADATA}");
+        let bytes = zip(&[
+            ("P-0123/Project.xml", &with_dtd),
+            ("P-0123/0.xml", INSTALLATION),
+        ])?;
+        assert!(format!("{:#}", read_project_bytes(&bytes).err().unwrap()).contains("DTD"));
+        assert!(read_project_bytes(b"this is not a zip").is_err());
+        let wrong = zip(&[("M-0001/Catalog.xml", "<KNX/>")])?;
+        assert!(
+            read_project_bytes(&wrong)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("metadata XML is missing")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn records_unresolved_links_and_rejects_duplicate_group_addresses() -> Result<()> {
+        let unresolved = INSTALLATION.replace("Links=\"GA-1 GA-2\"", "Links=\"GA-50 GA-2\"");
+        let bytes = zip(&[
+            ("P-0123/Project.xml", METADATA),
+            ("P-0123/0.xml", &unresolved),
+        ])?;
+        let imported = read_project_bytes(&bytes)?;
+        assert_eq!(imported.report.group_links, 2);
+        assert!(imported.report.warnings[0].contains("did not resolve"));
+
+        let duplicate = INSTALLATION.replace("Address=\"16386\"", "Address=\"16385\"");
+        let bytes = zip(&[
+            ("P-0123/Project.xml", METADATA),
+            ("P-0123/0.xml", &duplicate),
+        ])?;
+        assert!(read_project_bytes(&bytes).is_err());
+        Ok(())
+    }
+}

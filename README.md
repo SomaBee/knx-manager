@@ -11,21 +11,24 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Area | What works today |
 | --- | --- |
 | Projects and planner | Create and validate native YAML projects. In the browser, assign one or more switching functions to individual buttons on a multi-button switch. The planner reserves group addresses automatically and saves changes atomically. |
+| ETS migration | Convert an unprotected `.knxproj` export into a new native YAML project. The import covers project metadata, group addresses and declared DPTs, topology, installed device references, linked communication objects, and available room metadata. Verified with a real ETS6 export and public ETS4 and ETS6 samples. |
+| Project comparison and merge | Compare native projects by stable ID. Merge two revisions against a common base and review conflicts before writing to a new file. |
 | Home Assistant import | Create a new project from KNX configuration, the area registry, cataloged devices and groups, and passive bus observations. Imported data retains its source, including conflicting entries. |
+| Manufacturer catalog inspection | Read manufacturer, catalog, product, hardware, and application metadata from a `.knxprod` package. |
 | Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
-| Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. Verified on a real TP1 device. |
+| Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. An optional property inspection reports individual outcomes for a bounded set of standard device properties. Descriptor readback and property queries were verified on a real TP1 device. |
 | Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
-The browser planner and Home Assistant import work on project files. KNX management runs through separate CLI commands. Application and parameter downloads, broader device readback, and the remaining acceptance criteria are tracked in the specification.
+The browser planner and migration tools work on project files. KNX management runs through separate CLI commands. The specification tracks application and parameter downloads, broader device readback, and the remaining acceptance criteria.
 
 ## Planned features
 
 - **Floor plans and functions.** Map rooms and devices, connect installation locations to the functions they control, and integrate Home Assistant in both directions.
-- **Device catalog and readback.** Support manufacturer profiles, dynamic parameters, and communication objects. Read address, association, and communication object tables and compare the device state with the project.
+- **Device catalog and readback.** Build device profiles from catalog data, evaluate dynamic parameters and communication objects, and compare address, association, and communication object tables read from a device with the project.
 - **Commissioning.** Load applications, parameters, and group tables for verified device profiles. Account for couplers and filter tables, record partial successes, and read back changes.
-- **Professional workflows.** Merge concurrent edits, manage project archives, generate reports, back up and restore projects, and support KNX Secure, KNX IoT, and additional interfaces.
+- **Professional workflows.** Manage project archives, support collaborative editing and audit history, generate reports, back up and restore projects, and support KNX Secure, KNX IoT, and additional interfaces.
 
-The full catalog covers 24 feature areas with acceptance criteria for core workflows, device profiles, and manufacturer adapters. [Feature catalog and acceptance criteria](SPEC.md#feature-catalog-and-acceptance-criteria)
+The full catalog covers 25 feature areas with acceptance criteria for core workflows, device profiles, and manufacturer adapters. [Feature catalog and acceptance criteria](SPEC.md#feature-catalog-and-acceptance-criteria)
 
 ## Run locally
 
@@ -39,7 +42,7 @@ cargo run --locked -- serve project.yaml
 
 After building, you can run the same commands with the binary directly, for example `./target/debug/knx-manager serve project.yaml`.
 
-Open the project at [localhost:8787](http://127.0.0.1:8787). Name a switch and an actuator function, then drag the function onto the desired button. For keyboard or touchscreen use, select the two items in sequence. Multiple switching targets assigned to the same button share a group address. Open **Expertenansicht** in the current interface to see technical details.
+Open the project at [localhost:8787](http://127.0.0.1:8787). Name a switch and an actuator function, then drag the function onto the desired button. For keyboard or touchscreen use, select the two items in sequence. Multiple switching targets assigned to the same button share a group address. Open **Expert view** to see technical details.
 
 The planner saves assignments in YAML. Saving an edit reformats the YAML file and may remove comments.
 
@@ -54,7 +57,7 @@ allocation:
   start: "15/0/1"
   end: "15/0/255"
 group_addresses:
-  - id: beispiel-licht
+  - id: example-light
     address: "1/0/1"
     name: Light status
     dpt: "1.001"
@@ -76,14 +79,45 @@ cargo run --locked -- serve project.yaml \
 
 `monitor --json` prints one JSON object per event. Without `--duration`, the monitor runs until you press Ctrl+C. The service uses KNXnet/IP connection control to receive existing telegrams. It can currently decode eight DPT subtypes and shows the remaining values as raw data. Planner assignments belong to the local project file.
 
-## Import an existing installation
+## Import an ETS project
+
+Export your project from ETS as an unprotected `.knxproj` file and convert it locally. [ETS project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export)
 
 ```sh
-cargo run --locked -- import-home zuhause.yaml \
-  --ha-knx knx.yaml --areas bereiche.json --ha-context knx-kontext.json --bus beobachtungen.ndjson
+cargo run --locked -- import-ets example.knxproj migrated.yaml
+cargo run --locked -- validate migrated.yaml
+cargo run --locked -- serve migrated.yaml
+```
+
+The destination defaults to `project.yaml`. The CLI writes a new file and prints a JSON import report. The browser's **Import an ETS project** action converts the file through the local service and downloads a separate native YAML file. Continue editing and versioning the migrated project in YAML.
+
+The initial conversion brings across project information, group addresses and declared DPTs, topology, installed device references, linked communication objects, and room metadata where the export supplies it. The imported records describe the saved project. Confirm the installation state separately before commissioning. [KNX project schema](https://support.knx.org/hc/nl/article_attachments/17389755651474)
+
+## Import an installation from Home Assistant
+
+```sh
+cargo run --locked -- import-home home.yaml \
+  --ha-knx knx.yaml --areas areas.json --ha-context knx-context.json --bus observations.ndjson
 ```
 
 `--ha-knx` accepts a Home Assistant `knx` section or a standalone Home Assistant KNX YAML file. `--areas` accepts a sanitized JSON registry with `areas`, `devices`, and `entities` lists. `--ha-context` accepts a prepared Home Assistant KNX project context with `devices`, `groups`, and `objects` lists as well as `topology` and `group_ranges`. `--bus` accepts NDJSON from the passive monitor. These three supplementary inputs are optional. The new project retains the source of imported data. The command creates a new file, which you can check with `validate` before opening it. [Import model and examples](src/home_import.rs)
+
+## Compare or merge native projects
+
+```sh
+cargo run --locked -- diff before.yaml after.yaml
+cargo run --locked -- merge base.yaml ours.yaml theirs.yaml --output merged.yaml
+```
+
+The diff reports changes by stable ID as JSON. The merge uses `base.yaml` as the common revision and combines independent changes from the two edited projects. Conflicts produce a JSON report and stop the merge. A successful merge validates and creates a new YAML file. Use a new output path for each result.
+
+## Inspect a manufacturer catalog
+
+```sh
+cargo run --locked -- inspect-catalog product.knxprod
+```
+
+The JSON report lists manufacturer, catalog item, product, hardware, and application metadata. It also reports the number of parameters, communication objects, channels, and modules found in each application program. Inspection reads the package locally and leaves the project untouched. [KNX product packages](https://support.knx.org/hc/en-us/articles/360022205039-Import-Add-products)
 
 ## Read a device descriptor and plan an address change
 
@@ -91,11 +125,16 @@ cargo run --locked -- import-home zuhause.yaml \
 cargo run --locked -- device-info 1.1.20 \
   --gateway 192.0.2.10:3671 --tunnel-address 1.1.4
 
+cargo run --locked -- device-info 1.1.20 --properties \
+  --gateway 192.0.2.10:3671 --tunnel-address 1.1.4
+
 cargo run --locked -- program-address \
   --serial 00A1B2C3D4E5 --current 1.1.20 --to 1.1.21
 ```
 
-`device-info` sends a targeted read request and reports the device descriptor, medium, and mask version as JSON. The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
+`device-info` sends a targeted read request and reports the device descriptor, medium, and mask version as JSON. On supported plain TP1 devices, `--properties` also queries the manufacturer ID, serial number, firmware revision, interface objects, and application program details. The JSON report shows the outcome of each query.
+
+The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 
 ## Development and documentation
 
