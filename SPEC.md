@@ -155,7 +155,18 @@ For reconstruction, the service decodes readable parameters using the matching p
 
 The current System 7 reader verifies the table reference and embedded individual address before returning address and association evidence for the supported layout. The add-only planner uses this evidence to preserve existing associations and reject occupied objects or group addresses. For commissioning, verify each live communication object's role and flags, compile the matching group object descriptors, and demonstrate recovery from interruption for the exact application profile.
 
-The first table-only profile covers the switch, toggle feedback, and status LED roles of the MDT BE-TA55P8.02 application `M-0083_A-0224-20-FC8F`. The preview is tied to fresh readback and the requested links. Applying it saves the three configuration segments in a private backup and verifies the tables and parameter digest after restart. Keep this profile's acceptance evidence separate from full application and parameter downloads under P13.
+### System 7 table-only profiles
+
+The current implementation covers two MDT applications on plain TP1 with mask `0x0705`. It reads the installed application and hardware type, validates the active toggle mode and descriptors against the selected profile, and creates an add-only plan from a fresh device snapshot.
+
+| Product and application | Supported configuration | Evidence |
+| --- | --- | --- |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | Independent one-bit toggles for buttons 5–8. Scoped switch and feedback objects are 40/41, 50/51, 60/61, and 70/71. Feedback is optional for button 5. Button 7 can link status LED object 98 to its feedback group. | Table downloads and restart readback verified on TP1 hardware. |
+| MDT BE-TA55P4.02 · `M-0083_A-0226-20-90A5` | Independent one-bit toggle on button 3. The write scope covers switch object 20. | Table download and restart readback verified on TP1 hardware. |
+
+Both profiles use the group address segment at `0x4000`, the association segment at `0x4201`, and the group object segment at `0x4400`. The eight-button profile has a 464-byte group object segment followed by 586 parameter bytes at `0x45d0`. The four-button profile has a 272-byte group object segment followed by 334 parameter bytes at `0x4510`. Each download writes the active table ranges. It keeps the embedded individual address outside those ranges and carries forward the existing link order. Selected descriptors can gain the communication-enable bit. [System 7 image builder](src/system7_image.rs)
+
+The preview ID binds the requested image to the device snapshot. An apply checks it against a new snapshot, then saves the three original table segments and the parameter digest in a private backup. A local lock coordinates CLI programming sessions that use the same gateway address and port. After restart, the command checks the written ranges, the individual address, the loaded states and the parameter digest. If verification fails during the command, recovery checks device identity and the original parameter digest before attempting to restore the touched ranges. A separate restore from backup after process exit and end-to-end interruption testing remain acceptance work under P13 and P14. [System 7 download procedure](src/system7_download.rs)
 
 ## Collaboration and version control
 
@@ -164,6 +175,8 @@ Two people can work on the same project concurrently. Changes are based on a spe
 The service separately compares the last confirmed installation state, a fresh readback and the planned change. If a group link has changed on the device and the second person is planning a new switch-off delay, the preview shows both changes. Both can be accepted if the device profile confirms they are valid together. The project revision identifies the edited state. Readback verification provides evidence of the observed bus state.
 
 ## Device programming
+
+Installations can document which actuator output supplies fixtures that require continuous mains power. The planner must resolve address, scene, central command and Home Assistant links before allowing a protected output to switch or dim its load. Fixture actions should use the smart-light integration. Imported labels and group addresses alone do not establish the downstream wiring.
 
 The product scope includes individual addresses, device application programs, parameters, communication object associations and coupler filter tables. Support is reported per product, application program version and operation. The profile captures device-specific download procedures and how parameter changes affect dynamic communication objects. For initial commissioning, the interface guides the user through device identification, address assignment, application program selection and verification on the target device. [KNX download functions](https://support.knx.org/hc/en-us/articles/360007474340-Download-functions)
 

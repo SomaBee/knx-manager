@@ -17,8 +17,8 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Manufacturer catalog inspection | Read manufacturer, catalog, product, hardware, and application metadata from a `.knxprod` package. |
 | Telegram monitor | Passively receive telegrams over KNXnet/IP TCP. View source and destination addresses, service codes, raw data, and values for supported datapoint types (DPTs) in the browser or as JSON. Verified on a real KNX installation. |
 | Active device query | Read a type 0 device descriptor from a specific individual address. The result includes the mask version, medium, and raw response. An optional property inspection reports individual outcomes for a bounded set of standard device properties. Descriptor readback and property queries were verified on a real TP1 device. |
-| System 7 table readback and planning | Capture the current group address and association tables from the supported `0x0705` layout. Project new links over the observed baseline for the supported MDT application. Verified table reads against real TP1 hardware. |
-| System 7 table-only download | Preview and apply add-only links for switch object 60, feedback object 61, and LED object 98 on the supported MDT BE-TA55P8.02 application. The command uses live tables, saves a private backup, and verifies the result after restart. Verified on a real TP1 keypad. |
+| System 7 table readback and planning | Capture group address and association tables from the supported `0x0705` layout. Project new links over a saved readback for the MDT BE-TA55P8.02 application. Table reads have been verified on TP1 hardware. |
+| System 7 table-only download | Preview and apply add-only links for [supported MDT push buttons](#apply-new-links-to-a-supported-mdt-keypad). Both profiles have been verified on TP1 hardware. |
 | Individual address programming | Preview a serial-number-based address change and explicitly apply it on an unencrypted, directly connected TP segment. The write and subsequent readback have been verified in simulation. |
 
 The browser planner and migration tools work on project files. KNX management runs through separate CLI commands. The specification tracks application and parameter downloads, broader device readback, and the remaining acceptance criteria.
@@ -149,19 +149,35 @@ cargo run --locked -- plan-system7-links 1.1.20 --readback tables.json \
   --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
 ```
 
-The readback requires the matching table layout and verifies the device address stored in its group address table. The offline planner uses the current device associations and the addresses in the supplied projects. It adds links only to unassigned objects and preserves the order of other associations. Verify the installed application ID and the intended object roles independently.
+The readback requires the matching table layout and verifies the device address stored in its group address table. The offline planner supports `M-0083_A-0224-20-FC8F` and uses the saved associations and the addresses in the supplied projects. It adds links only to unassigned objects and preserves the order of other associations. Verify the installed application ID and the intended object roles independently.
 
-### Apply new links to the supported MDT keypad
+### Apply new links to a supported MDT keypad
 
-Run `download-system7-links` to preview the live change. This command checks the hardware type, installed application, load states, object roles, and current associations. You can supply `--serial` if the device exposes a production serial number. Supply each relevant existing project with `--baseline-project` to reserve its group addresses.
+Run `download-system7-links` to preview the change on a plain TP1 line. The command selects the profile by hardware type and installed application. It checks the load states, live button parameters, object descriptors, and current associations. You can supply `--serial` if the device exposes a production serial number. Supply each relevant existing project with `--baseline-project` to reserve its group addresses.
+
+| Product and application | Button | Supported object links |
+| --- | --- | --- |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 5, third row left | Switch 40, optional feedback 41 |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 6, third row right | Switch 50 and feedback 51 |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 7, bottom left | Switch 60, feedback 61, optional status LED 98 |
+| MDT BE-TA55P8.02 · `M-0083_A-0224-20-FC8F` | 8, bottom right | Switch 70 and feedback 71 |
+| MDT BE-TA55P4.02 · `M-0083_A-0226-20-90A5` | 3, bottom left | Switch 20 only |
+
+Each selected button needs an existing independent one-bit toggle configuration. Use distinct new group addresses for the switch and feedback. When linking object 98, use button 7's feedback address.
 
 ```sh
+# Eight-button keypad example
 cargo run --locked -- download-system7-links 1.1.20 \
   --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
   --link 60=15/0/21 --link 61=15/0/22 --link 98=15/0/22
+
+# Four-button keypad example
+cargo run --locked -- download-system7-links 1.1.22 \
+  --baseline-project project.yaml --gateway 192.0.2.10:3671 --tunnel-address 1.1.4 \
+  --link 20=15/0/23
 ```
 
-Apply the preview by repeating the command with `--apply PLAN_ID --backup /private/path/keypad-tables.json`. The device state must still match the preview. The partial download preserves the device address, earlier associations, and parameter memory. The keypad restarts briefly. A verified report checks the new tables and the original parameter digest after reconnecting.
+Apply the preview by repeating the command with `--apply PLAN_ID --backup /private/path/keypad-tables.json`. The command reads the device again and saves the original tables before writing. The partial download adds the new associations, preserves existing associations and their precedence, and changes only the communication-enable bit of a selected object descriptor when needed. The keypad restarts briefly. After reconnecting, the command verifies the written ranges, individual address, and original parameter digest.
 
 The example `program-address` command previews the change. To apply it, supply `--apply`, `--target-verified-free`, `--gateway`, and a dedicated `--tunnel-address`, along with the exact device serial number. The write path supports unencrypted serial number programming on a directly connected TP segment. It reads the serial number before and after the write. Before setting `--target-verified-free`, confirm that the address is unused in the installation, including reserved tunnel endpoints, and that this tool has exclusive use of the line for programming during the operation.
 
