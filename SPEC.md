@@ -45,6 +45,8 @@ Für jede Katalogposition führt die Release-Matrix Ziel, Plattform, unterstütz
 
 Die Produktversion darf die gesamte funktionale Abdeckung erst angeben, wenn alle Kernabläufe in der Matrix belegt sind. Geräte- und Herstellerabdeckung ist zusätzlich anhand der tatsächlich geprüften Kombinationen auszuweisen. Die Baseline bleibt versioniert, damit neue Funktionen und Protokollrevisionen als überprüfbare Änderungen ergänzt werden können.
 
+Die [README](README.md#was-heute-funktioniert) beschreibt den verfügbaren Stand und die Art der Prüfung. Eine Änderung des Funktionsumfangs aktualisiert die README und den zugehörigen Katalogeintrag bei Bedarf gemeinsam. Der Projektplan und die Abnahmen bleiben in dieser Spezifikation.
+
 ## Eigenes Projektformat und Einstieg
 
 Ein Projekt beginnt mit einem leeren, nativen Projektordner. Geräte und Verknüpfungen kommen durch Businventur, gezieltes Auslesen, manuelle Planung und die optionale Übernahme von Home-Assistant-Zuordnungen hinzu. Das Produkt unterstützt ausschließlich sein eigenes Format für Projektdateien, Projektsicherungen und Versionshistorie. Hersteller-Produktdaten dienen als unabhängige Quelle für Geräteprofile, etwa über passende `.knxprod`-Produktpakete vom Hersteller. [KNX-Produktdaten](https://support.knx.org/hc/en-us/articles/360022205039-Import-Add-products) · [KNX-Applikationsprogramme](https://support.knx.org/hc/en-us/articles/4557435461650-Create-an-application-program)
