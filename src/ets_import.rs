@@ -8,8 +8,10 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use serde::Serialize;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 use zip::ZipArchive;
 
+use crate::ets_archive_crypto::Ets6Password;
 use crate::project::{
     GroupAddress, HomeInventory, ImportedRoom, Project, RegisteredKnxDevice, RegisteredKnxGroup,
     RegisteredKnxObject, format_group_address,
@@ -47,13 +49,13 @@ pub struct EtsImportReport {
     pub warnings: Vec<String>,
 }
 
-pub fn read_project(path: &Path) -> Result<EtsImport> {
+pub fn read_project(path: &Path, password: Option<&str>) -> Result<EtsImport> {
     let input = File::open(path).with_context(|| format!("Open ETS project {}", path.display()))?;
     ensure!(
         input.metadata()?.len() <= MAX_ARCHIVE_SIZE as u64,
         "ETS archive exceeds the size limit"
     );
-    read_archive(input)
+    read_archive(input, password)
 }
 
 pub fn read_project_bytes(bytes: &[u8]) -> Result<EtsImport> {
@@ -61,26 +63,73 @@ pub fn read_project_bytes(bytes: &[u8]) -> Result<EtsImport> {
         bytes.len() <= MAX_ARCHIVE_SIZE,
         "ETS archive exceeds the size limit"
     );
-    read_archive(Cursor::new(bytes))
+    read_archive(Cursor::new(bytes), None)
 }
 
-fn read_archive(input: impl Read + Seek) -> Result<EtsImport> {
+fn read_archive(input: impl Read + Seek, password: Option<&str>) -> Result<EtsImport> {
     let mut archive = ZipArchive::new(input).context("Invalid ETS project ZIP archive")?;
+    let contents = archive_contents(&archive)?;
+    let Some((project_id, index)) = contents.protected else {
+        return read_documents(&mut archive, contents.documents, contents.directory, None);
+    };
+    ensure!(
+        contents.documents.is_empty(),
+        "ETS archive mixes unprotected project XML with a protected project archive"
+    );
+    let password = password.context("This ETS project is password-protected. Supply its project password through standard input with --password-stdin.")?;
+    let inner = read_plain_entry(&mut archive, index, MAX_ARCHIVE_SIZE as u64)
+        .context("Read the protected ETS project container")?;
+    let mut inner =
+        ZipArchive::new(Cursor::new(inner)).context("Invalid protected ETS project ZIP archive")?;
+    let contents = archive_contents(&inner)?;
+    ensure!(
+        contents.protected.is_none(),
+        "Protected ETS archive contains another nested project archive"
+    );
+    ensure!(
+        contents
+            .directory
+            .as_ref()
+            .is_none_or(|directory| directory == &project_id),
+        "Protected ETS project directory ID does not match its outer archive name"
+    );
+    let password = Ets6Password::new(password)?;
+    read_documents(
+        &mut inner,
+        contents.documents,
+        Some(project_id),
+        Some(&password),
+    )
+}
+
+#[derive(Default)]
+struct ArchiveContents {
+    documents: BTreeMap<Document, usize>,
+    directory: Option<String>,
+    protected: Option<(String, usize)>,
+}
+
+fn archive_contents(archive: &ZipArchive<impl Read + Seek>) -> Result<ArchiveContents> {
     ensure!(
         archive.len() <= MAX_ZIP_ENTRIES,
         "ETS archive has too many entries"
     );
-    let mut documents = BTreeMap::new();
-    let mut project_directory = None;
-    let mut protected_archive = false;
-    let mut saw_direct_documents = false;
+    ensure!(
+        !archive.has_duplicate_names(),
+        "ETS archive contains duplicate ZIP entry names"
+    );
+    let mut contents = ArchiveContents::default();
     for index in 0..archive.len() {
         let file = archive
-            .by_index_raw(index)
+            .by_index_data(index)
             .context("Read ETS archive directory")?;
         let name = file.name().context("Read ETS archive entry name")?;
-        if name.strip_suffix(".zip").is_some_and(project_folder) {
-            protected_archive = true;
+        if let Some(id) = name.strip_suffix(".zip").filter(|id| project_folder(id)) {
+            ensure!(
+                contents.protected.is_none(),
+                "ETS archive contains several protected projects"
+            );
+            contents.protected = Some((id.to_owned(), index));
             continue;
         }
         let (folder, document) = match name.split_once('/') {
@@ -102,31 +151,31 @@ fn read_archive(input: impl Read + Seek) -> Result<EtsImport> {
         };
         if let Some(folder) = folder {
             ensure!(
-                !saw_direct_documents,
+                contents.directory.is_some() || contents.documents.is_empty(),
                 "ETS archive contains incompatible project layouts"
             );
-            let known = project_directory.get_or_insert_with(|| folder.to_owned());
-            ensure!(known == folder, "ETS archive contains several projects");
+            let directory = contents.directory.get_or_insert_with(|| folder.to_owned());
+            ensure!(directory == folder, "ETS archive contains several projects");
         } else {
             ensure!(
-                project_directory.is_none(),
+                contents.directory.is_none(),
                 "ETS archive contains incompatible project layouts"
             );
-            saw_direct_documents = true;
         }
         ensure!(
-            !file.encrypted(),
-            "ETS project is encrypted and requires its project password"
-        );
-        ensure!(
-            documents.insert(document, index).is_none(),
+            contents.documents.insert(document, index).is_none(),
             "Duplicate ETS project document"
         );
     }
-    ensure!(
-        !protected_archive,
-        "ETS project is password-protected and contains an encrypted project archive"
-    );
+    Ok(contents)
+}
+
+fn read_documents(
+    archive: &mut ZipArchive<impl Read + Seek>,
+    documents: BTreeMap<Document, usize>,
+    expected_project_id: Option<String>,
+    password: Option<&Ets6Password>,
+) -> Result<EtsImport> {
     ensure!(
         documents.contains_key(&Document::ProjectInformation),
         "ETS project metadata XML is missing"
@@ -141,35 +190,59 @@ fn read_archive(input: impl Read + Seek) -> Result<EtsImport> {
     let mut raw = RawProject::default();
     let mut total_bytes = 0;
     for (document, index) in documents {
-        let file = archive.by_index(index).context("Open ETS project XML")?;
-        let name = file
+        let name = archive
+            .by_index_data(index)
+            .context("Read ETS archive directory")?
             .name()
             .context("Read ETS archive entry name")?
             .into_owned();
         let limit = MAX_XML_SIZE.min(MAX_TOTAL_XML_SIZE - total_bytes);
-        ensure!(
-            file.size() <= limit,
-            "ETS project XML exceeds the size limit in {name:?}"
-        );
-        let mut xml = Vec::new();
-        file.take(limit + 1)
-            .read_to_end(&mut xml)
-            .with_context(|| format!("Read {name:?}"))?;
-        ensure!(
-            xml.len() as u64 <= limit,
-            "ETS project XML exceeds the size limit in {name:?}"
+        let xml = Zeroizing::new(
+            match password {
+                Some(password) => password.read_entry(archive, index, limit),
+                None => read_plain_entry(archive, index, limit),
+            }
+            .with_context(|| format!("Read {name:?}"))?,
         );
         total_bytes += xml.len() as u64;
         raw.read_document(&xml, document)
             .with_context(|| format!("Parse {name:?}"))?;
     }
-    if let Some(folder) = project_directory {
+    if let Some(project_id) = expected_project_id {
         ensure!(
-            raw.project_id.as_deref() == Some(folder.as_str()),
-            "ETS project XML ID does not match its archive directory"
+            raw.project_id.as_deref() == Some(project_id.as_str()),
+            "ETS project XML ID does not match its archive project ID"
         );
     }
     raw.finish()
+}
+
+fn read_plain_entry(
+    archive: &mut ZipArchive<impl Read + Seek>,
+    index: usize,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let metadata = archive
+        .by_index_data(index)
+        .context("Read ETS archive directory")?;
+    ensure!(
+        !metadata.encrypted(),
+        "ETS ZIP entry uses an unsupported encryption layout"
+    );
+    ensure!(
+        metadata.size() <= limit,
+        "ETS archive entry exceeds the size limit"
+    );
+    let file = archive.by_index(index).context("Open ETS ZIP entry")?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .context("Read ETS ZIP entry")?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "ETS archive entry exceeds the size limit"
+    );
+    Ok(bytes)
 }
 
 fn project_folder(name: &str) -> bool {
@@ -934,12 +1007,20 @@ mod tests {
     </Installations></Project></KNX>"#;
 
     fn zip(entries: &[(&str, &str)]) -> Result<Vec<u8>> {
+        zip_bytes(
+            entries
+                .iter()
+                .map(|&(name, payload)| (name, payload.as_bytes())),
+        )
+    }
+
+    fn zip_bytes<'a>(entries: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<Vec<u8>> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for &(name, payload) in entries {
+        for (name, payload) in entries {
             zip.start_file(name, options)?;
-            zip.write_all(payload.as_bytes())?;
+            zip.write_all(payload)?;
         }
         Ok(zip.finish()?.into_inner())
     }
@@ -1025,6 +1106,49 @@ mod tests {
                 .to_string()
                 .contains("metadata XML is missing")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_unencrypted_protected_layouts() -> Result<()> {
+        let plain = zip(&[("project.xml", METADATA), ("0.xml", INSTALLATION)])?;
+        let nested = zip_bytes([("P-0123.zip", plain.as_slice())])?;
+        let recursive = zip_bytes([("P-0123.zip", nested.as_slice())])?;
+        let mixed = zip_bytes([
+            ("P-0123.zip", plain.as_slice()),
+            ("project.xml", METADATA.as_bytes()),
+        ])?;
+        let multiple = zip_bytes([
+            ("P-0123.zip", plain.as_slice()),
+            ("P-0124.zip", plain.as_slice()),
+        ])?;
+        let inconsistent_inner = zip(&[("P-0124/project.xml", METADATA)])?;
+        let inconsistent = zip_bytes([("P-0123.zip", inconsistent_inner.as_slice())])?;
+        for (bytes, expected) in [
+            (nested, "must use AES-256"),
+            (recursive, "another nested project archive"),
+            (mixed, "mixes unprotected project XML"),
+            (multiple, "several protected projects"),
+            (inconsistent, "directory ID does not match"),
+        ] {
+            let error = read_archive(Cursor::new(bytes), Some("synthetic fixture password"))
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicated_document_names_in_the_zip_directory() -> Result<()> {
+        let mut bytes = zip(&[("project.xml", METADATA), ("projeco.xml", METADATA)])?;
+        for offset in 0..bytes.len().saturating_sub(b"projeco.xml".len()) {
+            if bytes[offset..].starts_with(b"projeco.xml") {
+                bytes[offset + 6] = b't';
+            }
+        }
+        let error = read_project_bytes(&bytes).err().unwrap();
+        assert!(error.to_string().contains("duplicate ZIP entry names"));
         Ok(())
     }
 

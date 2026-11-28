@@ -11,7 +11,7 @@ The goal is to support the full lifecycle of a KNX installation, from floor plan
 | Area | What works today |
 | --- | --- |
 | Projects and planner | Create and validate native YAML projects. In the browser, assign one or more switching functions to individual buttons on a multi-button switch. The planner reserves group addresses automatically and saves changes atomically. |
-| ETS migration | Convert an unprotected `.knxproj` export into a new native YAML project. The import covers project metadata, group addresses and declared DPTs, topology, installed device references, linked communication objects, and available room metadata. Verified with a real ETS6 export and public ETS4 and ETS6 samples. |
+| ETS migration | Convert a `.knxproj` export into a new native YAML project. The CLI also accepts AES-256 protected ETS6 exports with their project password. The import covers project metadata, group addresses and declared DPTs, topology, installed device references, linked communication objects, and available room metadata. Verified with a real ETS6 export and public ETS4 and ETS6 samples, including a protected ETS6 example. |
 | Project comparison and merge | Compare native projects by stable ID. Merge two revisions against a common base and review conflicts before writing to a new file. |
 | Home Assistant import | Create a new project from KNX configuration, the area registry, cataloged devices and groups, and passive bus observations. Imported data retains its source, including conflicting entries. |
 | Manufacturer catalog inspection | Read manufacturer, catalog, product, hardware, and application metadata from a `.knxprod` package. |
@@ -81,7 +81,7 @@ cargo run --locked -- serve project.yaml \
 
 ## Import an ETS project
 
-Export your project from ETS as an unprotected `.knxproj` file and convert it locally. [ETS project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export)
+Export your project from ETS as a `.knxproj` file and convert it locally. [ETS project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export)
 
 ```sh
 cargo run --locked -- import-ets example.knxproj migrated.yaml
@@ -89,7 +89,9 @@ cargo run --locked -- validate migrated.yaml
 cargo run --locked -- serve migrated.yaml
 ```
 
-The destination defaults to `project.yaml`. The CLI writes a new file and prints a JSON import report. The browser's **Import an ETS project** action converts the file through the local service and downloads a separate native YAML file. Continue editing and versioning the migrated project in YAML.
+The destination defaults to `project.yaml`. The CLI writes a new file and prints a JSON import report. Use **Import an ETS project** in the browser to convert an unprotected export and download a separate native YAML file. Continue editing and versioning the migrated project in YAML.
+
+For an AES-256 protected ETS6 export, use `import-ets --password-stdin` and pass the project's password through standard input. The import uses the password to authenticate the archive and excludes project keys and credentials from the YAML. [KNX project schema](https://support.knx.org/hc/nl/article_attachments/17389755651474)
 
 The initial conversion brings across project information, group addresses and declared DPTs, topology, installed device references, linked communication objects, and room metadata where the export supplies it. The imported records describe the saved project. Confirm the installation state separately before commissioning. [KNX project schema](https://support.knx.org/hc/nl/article_attachments/17389755651474)
 

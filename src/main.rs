@@ -1,5 +1,6 @@
 mod commission;
 mod device;
+mod ets_archive_crypto;
 mod ets_import;
 mod home_import;
 mod manufacturer;
@@ -13,7 +14,7 @@ mod web;
 
 use std::{
     future::pending,
-    io::{self, Write},
+    io::{self, BufRead, Read, Write},
     net::SocketAddr,
     num::NonZeroU64,
     path::PathBuf,
@@ -71,6 +72,9 @@ enum Command {
         source: PathBuf,
         #[arg(value_name = "DESTINATION", default_value = "project.yaml")]
         destination: PathBuf,
+        /// Read the ETS6 project password from standard input.
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Inspect a manufacturer product package without installing it.
     InspectCatalog {
@@ -196,8 +200,25 @@ async fn main() -> Result<()> {
         Command::ImportEts {
             source,
             destination,
+            password_stdin,
         } => {
-            let imported = ets_import::read_project(&source)?;
+            let password = if password_stdin {
+                let mut input = zeroize::Zeroizing::new(String::new());
+                io::stdin()
+                    .lock()
+                    .take(4098)
+                    .read_line(&mut input)
+                    .context("Read the ETS project password from standard input")?;
+                Some(input)
+            } else {
+                None
+            };
+            let password = password.as_deref().map(|input| {
+                input.strip_suffix('\n').map_or(input.as_str(), |line| {
+                    line.strip_suffix('\r').unwrap_or(line)
+                })
+            });
+            let imported = ets_import::read_project(&source, password)?;
             imported.project.write_new(&destination)?;
             println!("{}", serde_json::to_string_pretty(&imported.report)?);
         }

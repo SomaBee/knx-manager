@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Cursor, Read, Write},
     net::TcpStream,
     path::Path,
     process::{Child, Command, Output, Stdio},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde_json::Value;
-use zip::{ZipWriter, write::SimpleFileOptions};
+use zip::{AesSalt, ZipWriter, write::SimpleFileOptions};
 
 const METADATA: &str = r#"<KNX xmlns="http://knx.org/xml/project/22" CreatedBy="ETS6">
     <Project Id="P-ABCD"><ProjectInformation Name="Lighting &amp; shading" GroupAddressStyle="ThreeLevel"/></Project>
@@ -41,12 +41,47 @@ fn write_ets_export(path: &Path, installation: &str) {
     archive.finish().unwrap();
 }
 
+fn write_protected_ets_export(path: &Path, outer_project_id: &str) {
+    // ETS6's derived ZIP credential for the synthetic project password "test".
+    let zip_password = b"2+IIP7ErCPPKxFjJXc59GFx2+w/1VTLHjJ2duc04CYQ=";
+    let mut inner = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, xml, salt_byte) in [("project.xml", METADATA, 1), ("0.xml", INSTALLATION, 2)] {
+        let options = SimpleFileOptions::default()
+            .with_aes_encryption_and_salt(zip_password, AesSalt::Aes256([salt_byte; 16]));
+        inner.start_file(name, options).unwrap();
+        inner.write_all(xml.as_bytes()).unwrap();
+    }
+    let inner_bytes = inner.finish().unwrap().into_inner();
+    let mut outer = ZipWriter::new(fs::File::create(path).unwrap());
+    outer
+        .start_file(
+            format!("{outer_project_id}.zip"),
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    outer.write_all(&inner_bytes).unwrap();
+    outer.finish().unwrap();
+}
+
 fn run(dir: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_knx-manager"))
         .args(arguments)
         .current_dir(dir)
         .output()
         .unwrap()
+}
+
+fn import_with_password(dir: &Path, source: &str, destination: &str, input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_knx-manager"))
+        .args(["import-ets", source, destination, "--password-stdin"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn check_success(output: Output) -> Vec<u8> {
@@ -112,6 +147,59 @@ fn rejects_an_invalid_ets_export_without_creating_a_project() {
     assert!(!failure.status.success());
     assert!(!dir.path().join("converted.yaml").exists());
     assert!(!failure.stderr.is_empty());
+}
+
+#[test]
+fn imports_protected_ets6_exports_only_with_the_supplied_password_and_matching_id() {
+    let dir = tempfile::tempdir().unwrap();
+    write_ets_export(&dir.path().join("plain.knxproj"), INSTALLATION);
+    let source = dir.path().join("protected.knxproj");
+    write_protected_ets_export(&source, "P-ABCD");
+    let original = fs::read(&source).unwrap();
+
+    let missing = run(
+        dir.path(),
+        &["import-ets", "protected.knxproj", "missing.yaml"],
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--password-stdin"));
+    assert!(!dir.path().join("missing.yaml").exists());
+
+    let wrong = import_with_password(
+        dir.path(),
+        "protected.knxproj",
+        "wrong.yaml",
+        b"incorrect fixture password\n",
+    );
+    let error = String::from_utf8_lossy(&wrong.stderr);
+    assert!(!wrong.status.success());
+    assert!(error.contains("password is incorrect"));
+    assert!(!error.contains("incorrect fixture password"));
+    assert!(!dir.path().join("wrong.yaml").exists());
+
+    let protected = check_success(import_with_password(
+        dir.path(),
+        "protected.knxproj",
+        "protected.yaml",
+        b"test\r\n",
+    ));
+    let unprotected = check_success(run(
+        dir.path(),
+        &["import-ets", "plain.knxproj", "plain.yaml"],
+    ));
+    assert_eq!(protected, unprotected);
+    assert_eq!(
+        fs::read(dir.path().join("protected.yaml")).unwrap(),
+        fs::read(dir.path().join("plain.yaml")).unwrap()
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
+
+    write_protected_ets_export(&dir.path().join("mismatched.knxproj"), "P-ABCE");
+    let mismatched =
+        import_with_password(dir.path(), "mismatched.knxproj", "mismatch.yaml", b"test");
+    assert!(!mismatched.status.success());
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("archive project ID"));
+    assert!(!dir.path().join("mismatch.yaml").exists());
 }
 
 #[test]
