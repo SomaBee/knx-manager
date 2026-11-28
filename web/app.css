@@ -131,6 +131,13 @@ h3 { font-size: .95rem; }
 .inventory-list small { display: block; color: var(--muted); }
 
 .panel { min-width: 0; padding: 1.15rem; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.project-import { grid-column: 1 / -1; }
+.project-import summary { cursor: pointer; font-weight: 650; }
+.project-import form { margin-top: .75rem; }
+.import-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.import-controls input { width: min(100%, 25rem); }
+.import-controls button { padding: .55rem .7rem; color: var(--accent); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; font-weight: 650; }
+.project-import ul { margin-bottom: 0; overflow-wrap: anywhere; }
 .planner { grid-column: 1 / -1; padding: clamp(1rem, 2.7vw, 1.7rem); }
 .planner-heading { margin-bottom: 1.25rem; }
 .planner-heading h2 { font-size: clamp(1.32rem, 3vw, 2rem); letter-spacing: -.04em; }

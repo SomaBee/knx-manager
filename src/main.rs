@@ -1,8 +1,11 @@
 mod commission;
 mod device;
+mod ets_import;
 mod home_import;
+mod manufacturer;
 mod monitor;
 mod project;
+mod project_merge;
 mod store;
 mod telegram;
 mod tunnel;
@@ -26,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Lokale KNX-Projektverwaltung und lesender Telegrammmonitor"
+    about = "Local KNX project manager and passive telegram monitor"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,23 +38,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Neues YAML-Projekt anlegen.
+    /// Create a new YAML project.
     Init {
         #[arg(default_value = "project.yaml")]
         project: PathBuf,
-        #[arg(long, default_value = "KNX-Projekt")]
+        #[arg(long, default_value = "KNX project")]
         name: String,
     },
-    /// Projektdatei prüfen.
+    /// Validate a project file.
     Validate {
         #[arg(default_value = "project.yaml")]
         project: PathBuf,
     },
-    /// Home-Assistant-KNX-Konfiguration und Busbeobachtungen als natives Projekt importieren.
+    /// Import Home Assistant KNX configuration and bus observations.
     ImportHome {
         #[arg(default_value = "zuhause.yaml")]
         project: PathBuf,
-        #[arg(long, default_value = "Zuhause")]
+        #[arg(long, default_value = "Home")]
         name: String,
         #[arg(long)]
         ha_knx: PathBuf,
@@ -62,14 +65,39 @@ enum Command {
         #[arg(long)]
         bus: Option<PathBuf>,
     },
-    /// Den Gerätedeskriptor eines einzelnen KNX-Teilnehmers aktiv lesen.
+    /// Convert an ETS .knxproj export to a new native YAML project.
+    ImportEts {
+        #[arg(value_name = "SOURCE")]
+        source: PathBuf,
+        #[arg(value_name = "DESTINATION", default_value = "project.yaml")]
+        destination: PathBuf,
+    },
+    /// Inspect a manufacturer product package without installing it.
+    InspectCatalog {
+        #[arg(value_name = "PACKAGE")]
+        package: PathBuf,
+    },
+    /// Compare two native projects by stable ID.
+    Diff { before: PathBuf, after: PathBuf },
+    /// Merge two native projects with a shared base into a new file.
+    Merge {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Read the device descriptor of one KNX participant.
     DeviceInfo {
-        #[arg(value_name = "GERÄTEADRESSE")]
+        #[arg(value_name = "DEVICE_ADDRESS")]
         address: String,
+        /// Also request a bounded set of standard device properties.
+        #[arg(long)]
+        properties: bool,
         #[command(flatten)]
         connection: ConnectionArgs,
     },
-    /// Die Individualadresse eines exakt per Seriennummer identifizierten Geräts planen oder setzen.
+    /// Plan or program the individual address of a device identified by serial number.
     ProgramAddress {
         #[arg(long)]
         serial: String,
@@ -77,29 +105,29 @@ enum Command {
         current: String,
         #[arg(long)]
         to: String,
-        /// Den geprüften Plan auf der Anlage ausführen.
+        /// Apply the verified plan to the installation.
         #[arg(long, requires_all = ["gateway", "tunnel_address", "target_verified_free"])]
         apply: bool,
-        /// Die Zieladresse wurde für die betroffene Linie als frei überprüft.
+        /// Confirm that the target address was verified free on its line.
         #[arg(long, requires = "apply")]
         target_verified_free: bool,
         #[command(flatten)]
         connection: ConnectionArgs,
     },
-    /// KNX-Telegramme passiv empfangen und im Terminal anzeigen.
+    /// Receive KNX telegrams passively and display them in the terminal.
     Monitor {
         #[command(flatten)]
         connection: ConnectionArgs,
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Empfang nach dieser Anzahl Sekunden beenden.
-        #[arg(long, value_name = "SEKUNDEN")]
+        /// Stop receiving after this many seconds.
+        #[arg(long, value_name = "SECONDS")]
         duration: Option<NonZeroU64>,
-        /// Ein JSON-Objekt pro Ereignis ausgeben.
+        /// Output one JSON object per event.
         #[arg(long)]
         json: bool,
     },
-    /// Projekt und optionalen Live-Monitor im lokalen Browser öffnen.
+    /// Open the project and optional live monitor in a local browser.
     Serve {
         #[arg(default_value = "project.yaml")]
         project: PathBuf,
@@ -112,11 +140,11 @@ enum Command {
 
 #[derive(Args)]
 struct ConnectionArgs {
-    /// KNXnet/IP-Gateway als IPv4-Adresse mit Port.
+    /// IPv4 address and port of the KNXnet/IP gateway.
     #[arg(long, requires = "tunnel_address", value_name = "IP:PORT")]
     gateway: Option<SocketAddr>,
-    /// Eigene, freie Individualadresse des Tunnels.
-    #[arg(long, requires = "gateway", value_name = "BEREICH.LINIE.TEILNEHMER")]
+    /// Dedicated, available individual address for this tunnel.
+    #[arg(long, requires = "gateway", value_name = "AREA.LINE.DEVICE")]
     tunnel_address: Option<String>,
 }
 
@@ -135,14 +163,13 @@ async fn main() -> Result<()> {
         Command::Init { project, name } => {
             Project::new(&name)?
                 .write_new(&project)
-                .with_context(|| format!("Projekt anlegen: {}", project.display()))?;
-            println!("Projekt angelegt: {}", project.display());
+                .with_context(|| format!("Create project {}", project.display()))?;
+            println!("Project created at {}", project.display());
         }
         Command::Validate { project } => {
-            let data = Project::load(&project)
-                .with_context(|| format!("Projekt lesen: {}", project.display()))?;
+            let data = Project::load(&project)?;
             println!(
-                "{} · Schema {} · {} Gruppenadressen",
+                "{} · Schema {} · {} group addresses",
                 data.name,
                 data.schema_version,
                 data.group_addresses.len()
@@ -166,19 +193,69 @@ async fn main() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::ImportEts {
+            source,
+            destination,
+        } => {
+            let imported = ets_import::read_project(&source)?;
+            imported.project.write_new(&destination)?;
+            println!("{}", serde_json::to_string_pretty(&imported.report)?);
+        }
+        Command::InspectCatalog { package } => {
+            let catalog = manufacturer::read_catalog(&package)?;
+            println!("{}", serde_json::to_string_pretty(&catalog)?);
+        }
+        Command::Diff { before, after } => {
+            let changes = project_merge::diff(&Project::load(&before)?, &Project::load(&after)?)?;
+            println!("{}", serde_json::to_string_pretty(&changes)?);
+        }
+        Command::Merge {
+            base,
+            ours,
+            theirs,
+            output,
+        } => {
+            match project_merge::merge(
+                &Project::load(&base)?,
+                &Project::load(&ours)?,
+                &Project::load(&theirs)?,
+            )? {
+                project_merge::MergeOutcome::Merged(project) => {
+                    project.write_new(&output)?;
+                    println!("Merged project created at {}", output.display());
+                }
+                project_merge::MergeOutcome::Conflicts(conflicts) => {
+                    println!("{}", serde_json::to_string_pretty(&conflicts)?);
+                    bail!("Project merge has {} conflicts.", conflicts.len());
+                }
+            }
+        }
         Command::DeviceInfo {
             address,
+            properties,
             connection,
         } => {
             let Some(connection) = connection.connection()? else {
-                bail!("Die Geräteabfrage benötigt --gateway und --tunnel-address.");
+                bail!("Device inspection requires --gateway and --tunnel-address.");
             };
             let target = parse_individual_address(&address)?;
-            let info =
-                device::read_device(connection.gateway, connection.individual_address, target)
-                    .await
-                    .with_context(|| format!("Gerät {address} lesen"))?;
-            println!("{}", serde_json::to_string_pretty(&info)?);
+            let output = if properties {
+                let inspection = device::inspect_device(
+                    connection.gateway,
+                    connection.individual_address,
+                    target,
+                )
+                .await
+                .with_context(|| format!("Inspect device {address}"))?;
+                serde_json::to_string_pretty(&inspection)?
+            } else {
+                let info =
+                    device::read_device(connection.gateway, connection.individual_address, target)
+                        .await
+                        .with_context(|| format!("Read device {address}"))?;
+                serde_json::to_string_pretty(&info)?
+            };
+            println!("{output}");
         }
         Command::ProgramAddress {
             serial,
@@ -192,7 +269,7 @@ async fn main() -> Result<()> {
             println!("{plan}");
             if apply {
                 let Some(connection) = connection.connection()? else {
-                    bail!("Die Adressprogrammierung benötigt einen eigenen Managementtunnel.");
+                    bail!("Address programming requires a dedicated management tunnel.");
                 };
                 let outcome = commission::program_address(
                     connection.gateway,
@@ -201,14 +278,14 @@ async fn main() -> Result<()> {
                     target_verified_free,
                 )
                 .await
-                .context("Individualadresse programmieren und per Seriennummer zurücklesen")?;
+                .context("Program the individual address and verify it by serial number")?;
                 println!(
                     "{}",
                     match outcome {
                         commission::AddressOutcome::AlreadyAssigned =>
-                            "Seriennummer und Zieladresse waren bereits bestätigt.",
+                            "The serial number already matched the target address.",
                         commission::AddressOutcome::Verified =>
-                            "Die programmierte Adresse wurde für die Seriennummer bestätigt.",
+                            "The device confirmed the new address for its serial number.",
                     }
                 );
             }
@@ -220,7 +297,7 @@ async fn main() -> Result<()> {
             json,
         } => {
             let Some(connection) = connection.connection()? else {
-                bail!("Der Monitor benötigt --gateway und --tunnel-address.");
+                bail!("The monitor requires --gateway and --tunnel-address.");
             };
             let project = project.as_deref().map(Project::load).transpose()?;
             terminal_monitor(connection, project.as_ref(), duration, json).await?;
@@ -230,8 +307,7 @@ async fn main() -> Result<()> {
             listen,
             connection,
         } => {
-            let data = Project::load(&project)
-                .with_context(|| format!("Projekt lesen: {}", project.display()))?;
+            let data = Project::load(&project)?;
             web::serve(listen, project, data, connection.connection()?).await?;
         }
     }
@@ -286,11 +362,11 @@ async fn terminal_monitor(
 
     let _ = shutdown.send(true);
     drop(events);
-    transport.await.context("Monitorprozess ausgefallen")??;
+    transport.await.context("Monitor task failed")??;
     result?;
-    eprintln!("{telegrams} Telegramme empfangen.");
+    eprintln!("Received {telegrams} telegrams.");
     if duration.is_some() && !connected {
-        bail!("Im Testzeitraum konnte kein KNX-Tunnel geöffnet werden.");
+        bail!("The KNX tunnel did not connect within the monitoring period.");
     }
     Ok(())
 }

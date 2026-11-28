@@ -146,31 +146,7 @@ async fn descriptor_exchange(
     target: u16,
     response_timeout: Duration,
 ) -> io::Result<([u8; 2], Vec<u8>)> {
-    let result = async {
-        let source = tunnel.individual_address();
-        tunnel
-            .send_cemi(&descriptor_read_cemi(source, target))
-            .await?;
-        time::timeout(response_timeout, async {
-            loop {
-                let cemi = tunnel.receive_cemi().await?;
-                if let Some(response) = descriptor_response(&cemi, target, source) {
-                    return Ok((response?, cemi));
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "no KNX Device Descriptor Type 0 response from {}",
-                    format_address(target)
-                ),
-            )
-        })?
-    }
-    .await;
+    let result = tunnel.query_descriptor(target, response_timeout).await;
     let _ = tunnel.close().await;
     result
 }
@@ -200,6 +176,38 @@ impl ManagementTunnel {
 impl<S: AsyncRead + AsyncWrite + Unpin> ManagementTunnel<S> {
     pub(crate) fn individual_address(&self) -> u16 {
         self.tunnel.individual_address
+    }
+
+    pub(super) async fn read_descriptor(&mut self, target: u16) -> io::Result<([u8; 2], Vec<u8>)> {
+        self.query_descriptor(target, DESCRIPTOR_TIMEOUT).await
+    }
+
+    async fn query_descriptor(
+        &mut self,
+        target: u16,
+        response_timeout: Duration,
+    ) -> io::Result<([u8; 2], Vec<u8>)> {
+        let source = self.individual_address();
+        self.send_cemi(&descriptor_read_cemi(source, target))
+            .await?;
+        time::timeout(response_timeout, async {
+            loop {
+                let cemi = self.receive_cemi().await?;
+                if let Some(response) = descriptor_response(&cemi, target, source) {
+                    return Ok((response?, cemi));
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "no KNX Device Descriptor Type 0 response from {}",
+                    format_address(target)
+                ),
+            )
+        })?
     }
 
     pub(crate) async fn send_cemi(&mut self, raw_cemi: &[u8]) -> io::Result<()> {

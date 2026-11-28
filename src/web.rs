@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Request, State,
+        DefaultBodyLimit, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, Method, StatusCode, header, uri::Authority},
@@ -25,6 +26,7 @@ use tokio::{
 };
 
 use crate::{
+    ets_import,
     monitor::{Connection, Decoder, Event},
     project::{PlanningKind, Project, ProjectError},
     store::edit_project,
@@ -132,11 +134,11 @@ pub async fn serve(
 ) -> Result<()> {
     ensure!(
         listen.ip().is_loopback(),
-        "Die erste Monitorversion lauscht nur auf Loopback."
+        "The web service requires a loopback address."
     );
     let listener = TcpListener::bind(listen)
         .await
-        .context("Lokalen HTTP-Port öffnen")?;
+        .context("Open local HTTP port")?;
     let (shutdown, stop) = watch::channel(false);
     let state = WebState {
         project: Arc::new(ProjectAccess {
@@ -183,6 +185,10 @@ pub async fn serve(
             }),
         )
         .route("/api/project", get(project_json))
+        .route(
+            "/api/import/ets",
+            post(import_ets).layer(DefaultBodyLimit::max(ets_import::MAX_ARCHIVE_SIZE)),
+        )
         .route("/api/points", post(add_point))
         .route("/api/buttons", post(add_button))
         .route("/api/links", post(add_link))
@@ -190,7 +196,7 @@ pub async fn serve(
         .layer(middleware::from_fn(local_requests))
         .with_state(state);
 
-    println!("Monitor geöffnet auf http://{}", listener.local_addr()?);
+    println!("Planner available at http://{}", listener.local_addr()?);
     let graceful_shutdown = shutdown.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -200,9 +206,9 @@ pub async fn serve(
         .await;
     let _ = shutdown.send(true);
     if let Some(worker) = worker {
-        worker.await.context("Monitorprozess ausgefallen")??;
+        worker.await.context("Monitor task failed")??;
     }
-    result.context("Lokaler Webdienst")
+    result.context("Local web service")
 }
 
 async fn collect(
@@ -284,6 +290,26 @@ impl IntoResponse for ApiError {
 async fn project_json(State(state): State<WebState>) -> ProjectResponse {
     let project = state.project.refresh().await?;
     Ok(Json(serde_json::json!(&*project)))
+}
+
+async fn import_ets(archive: Bytes) -> Response {
+    let converted = tokio::task::spawn_blocking(move || -> Result<_> {
+        let imported = ets_import::read_project_bytes(&archive)?;
+        Ok(serde_json::json!({
+            "yaml": serde_yaml_ng::to_string(&imported.project)?,
+            "report": imported.report,
+        }))
+    })
+    .await;
+    match converted {
+        Ok(Ok(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error": format!("{error:#}")})),
+        )
+            .into_response(),
+        Err(error) => ApiError(error.into()).into_response(),
+    }
 }
 
 #[derive(Deserialize)]

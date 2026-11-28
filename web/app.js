@@ -36,9 +36,12 @@ const nodes = {
   runs: el("telegram-rows"),
   monitorEmpty: el("monitor-empty"),
   streamGap: el("stream-gap"),
+  etsImport: el("ets-import-form"),
+  etsStatus: el("ets-import-status"),
+  etsWarnings: el("ets-import-warnings"),
 };
 const pointForms = { switch: el("switch-form"), actuator: el("actuator-form") };
-const time = new Intl.DateTimeFormat("de-AT", {
+const time = new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
 });
 const limit = 300;
@@ -52,7 +55,7 @@ let projectReady = false;
 let saving = false;
 let expert = false;
 let planStatus = { message: "", detail: "", tone: "info" };
-let connectionStatus = { message: "Verbindung wird geprüft", detail: "Verbindung wird geprüft", state: "connecting" };
+let connectionStatus = { message: "Checking connection", detail: "Checking connection", state: "connecting" };
 let telegrams = [];
 let received = [];
 let renderQueued = false;
@@ -120,8 +123,8 @@ function selectEndpoint(endpoint) {
   }
   selectedEndpoint = endpoint;
   updatePlanningControls();
-  const next = endpoint.kind === "button" ? "eine Funktion" : "eine Taste";
-  planningMessage(`${endpoint.fullName} ausgewählt. Wähle jetzt ${next}.`);
+  const next = endpoint.kind === "button" ? "a function" : "a button";
+  planningMessage(`Selected ${endpoint.fullName}. Choose ${next}.`);
 }
 
 function clearSelection() {
@@ -130,7 +133,7 @@ function clearSelection() {
   selectedEndpoint = null;
   updatePlanningControls();
   focusEndpoint(previous.id);
-  planningMessage("Auswahl aufgehoben.");
+  planningMessage("Selection cleared.");
 }
 
 function focusEndpoint(id) {
@@ -145,7 +148,7 @@ function connectEndpoints(source, target) {
 }
 
 function switchKeys(point) {
-  return [{ id: point.id, name: "Taste 1" }, ...(point.buttons ?? [])].map((key) => ({
+  return [{ id: point.id, name: "Button 1" }, ...(point.buttons ?? [])].map((key) => ({
     id: key.id,
     name: key.name,
     fullName: `${point.name}, ${key.name}`,
@@ -163,7 +166,7 @@ function pointCard(endpoint, count) {
   button.setAttribute("aria-label", endpoint.fullName);
   const name = textElement("span", endpoint.name);
   name.className = "point-name";
-  const active = textElement("span", count ? `${count} ${count === 1 ? "Verbindung" : "Verbindungen"}` : "Unverbunden");
+  const active = textElement("span", count ? `${count} ${count === 1 ? "connection" : "connections"}` : "Unconnected");
   active.className = "point-count";
   active.id = `point-description-${encodeURIComponent(endpoint.id)}`;
   button.setAttribute("aria-describedby", active.id);
@@ -213,10 +216,10 @@ function switchCard(point, keys, linkCounts) {
   const header = document.createElement("div");
   header.className = "switch-unit-header";
   const name = textElement("h4", point.name);
-  const add = textElement("button", "+ Taste");
+  const add = textElement("button", "+ Button");
   add.type = "button";
   add.className = "add-key";
-  add.setAttribute("aria-label", `Taste zu ${point.name} hinzufügen`);
+  add.setAttribute("aria-label", `Add a button to ${point.name}`);
   add.addEventListener("click", () => createPlanningKey(point));
   header.append(name, add);
   const controls = document.createElement("ul");
@@ -247,14 +250,14 @@ function renderPlanning() {
       linkCounts.set(id, (linkCounts.get(id) || 0) + 1);
     }
     const item = document.createElement("li");
-    const source = textElement("span", endpoints.get(link.switch_id)?.fullName ?? "Taste");
+    const source = textElement("span", endpoints.get(link.switch_id)?.fullName ?? "Button");
     source.className = "link-from";
     const arrow = textElement("span", "→");
     arrow.className = "link-arrow";
-    arrow.setAttribute("aria-label", "steuert");
-    const target = textElement("span", endpoints.get(link.actuator_id)?.name ?? "Funktion");
+    arrow.setAttribute("aria-label", "controls");
+    const target = textElement("span", endpoints.get(link.actuator_id)?.name ?? "Function");
     target.className = "link-to";
-    const address = textElement("code", groupAddresses.get(link.group_address_id) ?? "Adresse offen");
+    const address = textElement("code", groupAddresses.get(link.group_address_id) ?? "Address pending");
     address.className = "link-address";
     address.hidden = !expert;
     item.append(source, arrow, target, address);
@@ -274,8 +277,8 @@ function renderPlanning() {
   }
   nodes.switchesEmpty.hidden = switches.childElementCount > 0;
   nodes.actuatorsEmpty.hidden = actuators.childElementCount > 0;
-  nodes.switchesEmpty.textContent = "Noch keine Schalter angelegt.";
-  nodes.actuatorsEmpty.textContent = "Noch keine Funktionen oder Aktoren angelegt.";
+  nodes.switchesEmpty.textContent = "No switches yet.";
+  nodes.actuatorsEmpty.textContent = "No functions or actuators yet.";
   nodes.switches.replaceChildren(switches);
   nodes.actuators.replaceChildren(actuators);
   selectedEndpoint = endpoints.get(selectedEndpoint?.id) ?? null;
@@ -311,26 +314,28 @@ function renderInventory() {
       roomCounts.set(binding.room_id, (roomCounts.get(binding.room_id) ?? 0) + 1);
     }
   }
-  const statusParts = [`${bindings.length} Zuordnungen`, `${rooms.size} Bereiche`];
-  if (registered.length) statusParts.push(`${registered.length} hinterlegte Geräte`);
+  const statusParts = [`${rooms.size} rooms`];
+  if (bindings.length) statusParts.unshift(`${bindings.length} Home Assistant bindings`);
+  if (registered.length) statusParts.push(`${registered.length} registered devices`);
   nodes.homeCounts.textContent = statusParts.join(" · ");
-  nodes.inventoryRoomsTitle.textContent = `Home-Assistant-Bereiche (${rooms.size})`;
-  nodes.inventoryBindingsTitle.textContent = `Home-Assistant-Zuordnungen (${bindings.length})`;
+  nodes.inventoryRoomsTitle.textContent = `Rooms and areas (${rooms.size})`;
+  nodes.inventorySearch.closest("details").hidden = bindings.length === 0;
+  nodes.inventoryBindingsTitle.textContent = `Home Assistant bindings (${bindings.length})`;
   nodes.inventoryRooms.replaceChildren(...Array.from(rooms, ([id, name]) => {
     const row = textElement("li", name);
     const count = roomCounts.get(id) ?? 0;
-    if (count) row.append(textElement("small", `${count} zugeordnete Einträge`));
+    if (count) row.append(textElement("small", `${count} linked entries`));
     return row;
   }));
-  const query = nodes.inventorySearch.value.trim().toLocaleLowerCase("de-AT");
+  const query = nodes.inventorySearch.value.trim().toLocaleLowerCase("en-GB");
   const addresses = new Map(groups.map((group) => [group.id, group.address]));
   const matches = bindings.filter((binding) => [
     binding.name, binding.registry_name, binding.entity_id, rooms.get(binding.room_id), binding.platform,
-  ].some((value) => value?.toLocaleLowerCase("de-AT").includes(query)));
+  ].some((value) => value?.toLocaleLowerCase("en-GB").includes(query)));
   nodes.inventoryEmpty.hidden = matches.length !== 0;
   nodes.inventoryBindings.replaceChildren(...matches.map((binding) => {
-    const row = textElement("li", binding.name ?? binding.registry_name ?? binding.entity_id ?? "KNX-Ereignis");
-    const subtitle = rooms.get(binding.room_id) ?? (binding.entity_id ? "Ohne zugeordneten Bereich" : null);
+    const row = textElement("li", binding.name ?? binding.registry_name ?? binding.entity_id ?? "KNX event");
+    const subtitle = rooms.get(binding.room_id) ?? (binding.entity_id ? "No assigned area" : null);
     if (subtitle) row.append(textElement("small", subtitle));
     if (expert) {
       const detail = Array.from(new Set((binding.targets ?? []).map((target) =>
@@ -341,16 +346,16 @@ function renderInventory() {
   }));
   nodes.inventoryDevicesPanel.hidden = !expert || (!observed.length && !registered.length);
   nodes.inventoryDevicesTitle.textContent =
-    `KNX-Teilnehmer (${registered.length} hinterlegt, ${observed.length} beobachtet)`;
+    `KNX devices (${registered.length} registered, ${observed.length} observed)`;
   nodes.inventoryDevices.replaceChildren(
     ...registered.map((device) => {
       const row = textElement("li", [device.individual_address, device.name].filter(Boolean).join(" · "));
-      row.append(textElement("small", "In Home Assistant hinterlegt"));
+      row.append(textElement("small", "From the imported project"));
       return row;
     }),
     ...observed.map((device) => {
       const row = textElement("li", device.individual_address);
-      row.append(textElement("small", `${device.telegram_count} Telegramme beobachtet`));
+      row.append(textElement("small", `${device.telegram_count} telegrams observed`));
       return row;
     }),
   );
@@ -370,7 +375,55 @@ async function savePlanningChange(path, fields) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(fields),
   });
-  return readProjectResponse(response, "Die Änderung konnte nicht gespeichert werden.");
+  return readProjectResponse(response, "Could not save the change.");
+}
+
+async function importEts(event) {
+  event.preventDefault();
+  const input = nodes.etsImport.elements.archive;
+  const archive = input.files[0];
+  if (!archive) return;
+  const button = nodes.etsImport.querySelector("button");
+  input.disabled = true;
+  button.disabled = true;
+  nodes.etsStatus.hidden = false;
+  nodes.etsStatus.classList.remove("warning");
+  nodes.etsStatus.textContent = "Converting project…";
+  nodes.etsWarnings.hidden = true;
+  nodes.etsWarnings.replaceChildren();
+  try {
+    const response = await fetch("./api/import/ets", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: archive,
+    });
+    const data = await response.json().catch(() => null);
+    if (response.status === 413) throw new Error("The project archive exceeds the upload limit.");
+    if (!response.ok || typeof data?.yaml !== "string") {
+      throw new Error(data?.error || "Could not convert the ETS project.");
+    }
+    const filename = `${archive.name.replace(/\.knxproj$/i, "")}.yaml`;
+    const download = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([data.yaml], { type: "application/yaml" }));
+    download.href = url;
+    download.download = filename;
+    document.body.append(download);
+    download.click();
+    download.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    nodes.etsStatus.textContent = `Converted project. Open the downloaded ${filename} as a native project.`;
+    const warnings = data.report?.warnings ?? [];
+    if (warnings.length) {
+      nodes.etsWarnings.replaceChildren(...warnings.map((warning) => textElement("li", warning)));
+      nodes.etsWarnings.hidden = false;
+    }
+  } catch (error) {
+    nodes.etsStatus.textContent = error.message;
+    nodes.etsStatus.classList.add("warning");
+  } finally {
+    input.disabled = false;
+    button.disabled = false;
+  }
 }
 
 async function createPoint(kind) {
@@ -378,20 +431,20 @@ async function createPoint(kind) {
   const input = pointForms[kind].elements.name;
   const name = input.value.trim();
   if (!name) {
-    planningMessage(kind === "switch" ? "Gib dem Schalter einen Namen." : "Gib der Funktion einen Namen.", "error");
+    planningMessage(kind === "switch" ? "Enter a name for the switch." : "Enter a name for the function.", "error");
     input.focus();
     return;
   }
   saving = true;
   updatePlanningControls();
-  planningMessage("Wird gespeichert …");
+  planningMessage("Saving…");
   try {
     applyProject(await savePlanningChange("./api/points", { name, kind }));
     if (input.value.trim() === name) input.value = "";
     input.focus();
-    planningMessage(`${name} hinzugefügt.`);
+    planningMessage(`Added ${name}.`);
   } catch (error) {
-    planningMessage("Der Name konnte nicht gespeichert werden.", "error", error.message);
+    planningMessage("Could not save the name.", "error", error.message);
   } finally {
     saving = false;
     updatePlanningControls();
@@ -402,14 +455,14 @@ async function createPlanningKey(point) {
   if (!projectReady || saving) return;
   saving = true;
   updatePlanningControls();
-  planningMessage("Taste wird hinzugefügt …");
+  planningMessage("Adding button…");
   try {
     applyProject(await savePlanningChange("./api/buttons", { switch_id: point.id }));
     const key = points.find((item) => item.id === point.id)?.buttons?.at(-1);
     if (key) focusEndpoint(key.id);
-    planningMessage(`${key?.name ?? "Taste"} zu ${point.name} hinzugefügt.`);
+    planningMessage(`Added ${key?.name ?? "button"} to ${point.name}.`);
   } catch (error) {
-    planningMessage("Die Taste konnte nicht hinzugefügt werden.", "error", error.message);
+    planningMessage("Could not add the button.", "error", error.message);
   } finally {
     saving = false;
     updatePlanningControls();
@@ -419,22 +472,22 @@ async function createPlanningKey(point) {
 async function createLink(keyId, actuatorId) {
   if (!projectReady || saving) return;
   if (links.some((link) => link.switch_id === keyId && link.actuator_id === actuatorId)) {
-    planningMessage("Diese Taste und Funktion sind bereits verbunden.");
+    planningMessage("This button and function are already connected.");
     return;
   }
   saving = true;
   updatePlanningControls();
-  planningMessage("Verbindung wird gespeichert …");
+  planningMessage("Saving connection…");
   try {
     const project = await savePlanningChange("./api/links", { switch_id: keyId, actuator_id: actuatorId });
     selectedEndpoint = null;
     applyProject(project);
     const link = links.find((item) => item.switch_id === keyId && item.actuator_id === actuatorId);
     const address = groups.find((group) => group.id === link?.group_address_id)?.address;
-    const confirm = "Verbindung im Projekt gespeichert.";
-    planningMessage(confirm, "info", address ? `${confirm} Gruppenadresse ${address}.` : confirm);
+    const confirm = "Connection saved.";
+    planningMessage(confirm, "info", address ? `${confirm} Group address ${address}.` : confirm);
   } catch (error) {
-    planningMessage("Die Verbindung konnte nicht gespeichert werden.", "error", error.message);
+    planningMessage("Could not save the connection.", "error", error.message);
   } finally {
     saving = false;
     updatePlanningControls();
@@ -455,7 +508,7 @@ function renderGroups() {
     list.append(item);
   }
   const empty = !list.childElementCount;
-  nodes.groupsEmpty.textContent = groups.length ? "Keine passende Gruppenadresse." : "Das Projekt enthält noch keine Gruppenadressen.";
+  nodes.groupsEmpty.textContent = groups.length ? "No matching group addresses." : "No group addresses yet.";
   nodes.groupsEmpty.hidden = !empty;
   nodes.groups.replaceChildren(list);
 }
@@ -474,7 +527,7 @@ function row(event) {
   const source = textElement("td", frame.source ?? "—");
   const dest = textElement("td", frame.destination ?? "—");
   if (event.group_name) dest.append(textElement("small", event.group_name));
-  const service = textElement("td", frame.service ?? frame.message_type ?? "Unbekannt");
+  const service = textElement("td", frame.service ?? frame.message_type ?? "Unknown");
   const value = document.createElement("td");
   if (frame.value !== null && frame.value !== undefined) {
     const display = typeof frame.value === "string" ? frame.value : JSON.stringify(frame.value);
@@ -488,11 +541,11 @@ function row(event) {
 }
 
 function updateCounts() {
-  nodes.telegramCount.textContent = `${telegrams.length} im Verlauf`;
+  nodes.telegramCount.textContent = `${telegrams.length} in history`;
   const visible = nodes.runs.childElementCount > 0;
   nodes.telegramTable.hidden = !visible;
   nodes.monitorEmpty.hidden = visible;
-  nodes.monitorEmpty.textContent = telegrams.length ? "Keine passenden Telegramme." : "Noch keine Telegramme im Verlauf.";
+  nodes.monitorEmpty.textContent = telegrams.length ? "No matching telegrams." : "No telegrams in history.";
 }
 
 function renderTelegrams() {
@@ -518,16 +571,16 @@ function flushReceived() {
 function monitorMessage(event) {
   switch (event.type) {
     case "offline":
-      status(event.type, "Projektansicht · offline");
+      status(event.type, "Project offline");
       break;
     case "connecting":
-      status(event.type, "Busverbindung wird geöffnet", "KNX-Tunnel wird geöffnet");
+      status(event.type, "Connecting to the bus", "Opening KNX tunnel");
       break;
     case "connected":
-      status(event.type, "Busverbindung aktiv", `Live · Tunnel ${event.individual_address}`);
+      status(event.type, "Connected to the bus", `Live · Tunnel ${event.individual_address}`);
       break;
     case "disconnected":
-      status(event.type, "Busverbindung getrennt", `KNX-Tunnel getrennt · ${event.error}`);
+      status(event.type, "Bus connection lost", `KNX tunnel disconnected · ${event.error}`);
       break;
     case "telegram":
       if (received.length === limit) {
@@ -548,7 +601,7 @@ function monitorMessage(event) {
 
 function showGap(count) {
   missed += count;
-  nodes.streamGap.textContent = `Monitorlücke · ${missed} Ereignisse übersprungen`;
+  nodes.streamGap.textContent = `Monitor missed ${missed} events`;
   nodes.streamGap.hidden = false;
 }
 
@@ -563,7 +616,7 @@ function connectMonitor() {
   });
   socket.addEventListener("message", ({ data }) => monitorMessage(JSON.parse(data)));
   socket.addEventListener("close", () => {
-    status("disconnected", "Verbindung zum Dienst getrennt", "Lokaler Monitor getrennt · erneuter Verbindungsaufbau");
+    status("disconnected", "Connection to the local service lost", "Local monitor reconnecting");
     setTimeout(connectMonitor, 1500);
   });
 }
@@ -578,6 +631,7 @@ for (const [kind, form] of Object.entries(pointForms)) {
 }
 nodes.cancelSelection.addEventListener("click", clearSelection);
 nodes.expert.addEventListener("click", toggleExpert);
+nodes.etsImport.addEventListener("submit", importEts);
 nodes.inventorySearch.addEventListener("input", renderInventory);
 nodes.planner.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && selectedEndpoint && !saving) {
@@ -586,12 +640,12 @@ nodes.planner.addEventListener("keydown", (event) => {
   }
 });
 fetch("./api/project")
-  .then((response) => readProjectResponse(response, "Projekt konnte nicht geladen werden."))
+  .then((response) => readProjectResponse(response, "Could not load the project."))
   .then(applyProject)
   .catch((error) => {
-    nodes.project.textContent = "Projekt nicht verfügbar";
+    nodes.project.textContent = "Project unavailable";
     nodes.switchesEmpty.hidden = true;
     nodes.actuatorsEmpty.hidden = true;
-    planningMessage("Projekt konnte nicht geladen werden.", "error", error.message);
+    planningMessage("Could not load the project.", "error", error.message);
   });
 connectMonitor();

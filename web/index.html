@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="de-AT">
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>KNX-Projektverwaltung</title>
+    <title>KNX Manager</title>
     <link rel="stylesheet" href="./app.css">
     <script src="./app.js" defer></script>
   </head>
@@ -13,111 +13,123 @@
         <div class="identity">
           <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
           <div>
-            <p class="product">KNX-Projektverwaltung</p>
-            <h1 id="project-name">Projekt wird geladen</h1>
+            <p class="product">KNX Manager</p>
+            <h1 id="project-name">Loading project</h1>
           </div>
         </div>
         <div class="topbar-actions">
-          <p class="connection" id="connection" role="status">Verbindung wird geprüft</p>
+          <p class="connection" id="connection" role="status">Checking connection</p>
           <button class="expert-toggle" id="expert-toggle" type="button" aria-expanded="false"
-            aria-controls="groups-panel monitor-panel inventory-devices">Expertenansicht</button>
+            aria-controls="groups-panel monitor-panel inventory-devices">Expert view</button>
         </div>
       </div>
     </header>
     <main class="workspace">
       <section class="panel home-inventory" id="home-inventory" aria-labelledby="home-title" hidden>
         <div class="panel-heading">
-          <h2 id="home-title">Übernommener Bestand</h2>
+          <h2 id="home-title">Imported inventory</h2>
           <span id="home-counts"></span>
         </div>
         <div class="inventory-layout">
           <details id="inventory-rooms">
-            <summary id="inventory-rooms-title">Home-Assistant-Bereiche</summary>
+            <summary id="inventory-rooms-title">Home Assistant areas</summary>
             <ul class="inventory-list" id="inventory-room-list"></ul>
           </details>
           <details id="inventory-bindings" open>
-            <summary id="inventory-bindings-title">Home-Assistant-Zuordnungen</summary>
-            <label for="inventory-search">Im Bestand suchen</label>
-            <input id="inventory-search" type="search" placeholder="Name, Raum oder Entität">
-            <p class="notice" id="inventory-empty" hidden>Keine passende Zuordnung.</p>
+            <summary id="inventory-bindings-title">Home Assistant bindings</summary>
+            <label for="inventory-search">Search inventory</label>
+            <input id="inventory-search" type="search" placeholder="Name, room or entity">
+            <p class="notice" id="inventory-empty" hidden>No matching bindings.</p>
             <ul class="inventory-list" id="inventory-binding-list"></ul>
           </details>
           <details id="inventory-devices" hidden>
-            <summary id="inventory-devices-title">KNX-Teilnehmer</summary>
+            <summary id="inventory-devices-title">KNX devices</summary>
             <ul class="inventory-list" id="inventory-device-list"></ul>
           </details>
         </div>
       </section>
       <section class="panel planner" id="planner" aria-labelledby="planner-title">
         <div class="planner-heading">
-          <h2 id="planner-title">Funktionen mit Tasten verbinden</h2>
-          <p id="planning-instructions">Zieh eine Funktion auf eine Taste oder wähle beide nacheinander aus.</p>
+          <h2 id="planner-title">Connect buttons to functions</h2>
+          <p id="planning-instructions">Drag a function onto a button or select the two in sequence.</p>
         </div>
         <div class="planning-board" aria-describedby="planning-instructions">
           <section class="point-column source-column" aria-labelledby="switches-title">
             <div class="point-column-heading">
               <span class="point-symbol switch-symbol" aria-hidden="true"></span>
-              <h3 id="switches-title">Schalter</h3>
+              <h3 id="switches-title">Switches</h3>
             </div>
             <form class="point-form" id="switch-form">
-              <label class="sr-only" for="switch-name">Name des Schalters</label>
-              <input id="switch-name" name="name" placeholder="z. B. Taster beim Eingang" required disabled>
-              <button type="submit" aria-label="Schalter hinzufügen" disabled>Hinzufügen</button>
+              <label class="sr-only" for="switch-name">Switch name</label>
+              <input id="switch-name" name="name" placeholder="e.g. Entry switch" required disabled>
+              <button type="submit" aria-label="Add switch" disabled>Add</button>
             </form>
-            <p class="point-empty" id="switches-empty">Projekt wird geladen …</p>
+            <p class="point-empty" id="switches-empty">Loading project …</p>
             <ul class="point-list" id="switch-list"></ul>
           </section>
           <div class="board-connector" aria-hidden="true"><span></span></div>
           <section class="point-column target-column" aria-labelledby="actuators-title">
             <div class="point-column-heading">
               <span class="point-symbol actuator-symbol" aria-hidden="true"></span>
-              <h3 id="actuators-title">Funktionen und Aktoren</h3>
+              <h3 id="actuators-title">Functions and actuators</h3>
             </div>
             <form class="point-form" id="actuator-form">
-              <label class="sr-only" for="actuator-name">Name der Funktion oder des Aktors</label>
-              <input id="actuator-name" name="name" placeholder="z. B. Licht Küche" required disabled>
-              <button type="submit" aria-label="Funktion oder Aktor hinzufügen" disabled>Hinzufügen</button>
+              <label class="sr-only" for="actuator-name">Function or actuator name</label>
+              <input id="actuator-name" name="name" placeholder="e.g. Kitchen light" required disabled>
+              <button type="submit" aria-label="Add function or actuator" disabled>Add</button>
             </form>
-            <p class="point-empty" id="actuators-empty">Projekt wird geladen …</p>
+            <p class="point-empty" id="actuators-empty">Loading project …</p>
             <ul class="point-list" id="actuator-list"></ul>
           </section>
         </div>
         <div class="planner-status-row">
           <p class="planner-status" id="planner-status" role="status"></p>
-          <button class="cancel-selection" id="cancel-selection" type="button" hidden>Auswahl aufheben</button>
+          <button class="cancel-selection" id="cancel-selection" type="button" hidden>Clear selection</button>
         </div>
         <section class="links" aria-labelledby="links-title">
           <div class="links-heading">
-            <h3 id="links-title">Verbindungen</h3>
-            <span>Im Projekt gespeichert</span>
+            <h3 id="links-title">Connections</h3>
+            <span>Saved in the project</span>
           </div>
-          <p class="notice" id="links-empty">Es gibt noch keine Verbindungen.</p>
+          <p class="notice" id="links-empty">No connections yet.</p>
           <ul class="link-list" id="link-list"></ul>
         </section>
       </section>
+      <details class="panel project-import">
+        <summary>Import an ETS project</summary>
+        <form id="ets-import-form">
+          <label for="ets-archive">ETS project export (.knxproj)</label>
+          <div class="import-controls">
+            <input id="ets-archive" name="archive" type="file" accept=".knxproj" required>
+            <button type="submit">Convert to YAML</button>
+          </div>
+        </form>
+        <p id="ets-import-status" class="notice" role="status" hidden></p>
+        <ul id="ets-import-warnings" hidden></ul>
+      </details>
       <section class="panel groups" id="groups-panel" aria-labelledby="groups-title" hidden>
         <div class="panel-heading">
-          <h2 id="groups-title">Gruppenadressen</h2>
+          <h2 id="groups-title">Group addresses</h2>
           <span id="schema"></span>
         </div>
-        <label for="group-search">Adresssuche</label>
-        <input id="group-search" type="search" placeholder="Name, Adresse oder DPT">
+        <label for="group-search">Find an address</label>
+        <input id="group-search" type="search" placeholder="Name, address or DPT">
         <p class="notice" id="groups-empty" hidden></p>
         <ul id="group-list" class="group-list"></ul>
       </section>
       <section class="panel monitor" id="monitor-panel" aria-labelledby="monitor-title" hidden>
         <div class="panel-heading">
-          <h2 id="monitor-title">Telegrammmonitor</h2>
-          <span id="telegram-count">0 im Verlauf</span>
+          <h2 id="monitor-title">Telegram monitor</h2>
+          <span id="telegram-count">0 in history</span>
         </div>
-        <label for="telegram-search">Telegramme filtern</label>
-        <input id="telegram-search" type="search" placeholder="Quelle, Ziel oder Dienst">
+        <label for="telegram-search">Filter telegrams</label>
+        <input id="telegram-search" type="search" placeholder="Source, destination or service">
         <p class="warning" id="stream-gap" role="status" hidden></p>
-        <p class="notice" id="monitor-empty">Noch keine Telegramme im Verlauf.</p>
+        <p class="notice" id="monitor-empty">No telegrams in history.</p>
         <div class="table-scroll" id="telegram-table" hidden>
           <table>
             <thead>
-              <tr><th>Zeit</th><th>Quelle</th><th>Ziel</th><th>Dienst</th><th>Wert / Rohdaten</th></tr>
+              <tr><th>Time</th><th>Source</th><th>Destination</th><th>Service</th><th>Value / raw data</th></tr>
             </thead>
             <tbody id="telegram-rows"></tbody>
           </table>

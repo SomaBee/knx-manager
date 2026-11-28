@@ -1,3 +1,6 @@
 /target/
 /.local/
 *.knx.lock
+*.knxproj
+*.knxprojarchive
+*.knxkeys
