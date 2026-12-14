@@ -38,6 +38,14 @@ const STATE_UNLOADED: u8 = 0;
 const START_LOADING: u8 = 1;
 const LOAD_COMPLETED: u8 = 2;
 const UNLOAD: u8 = 4;
+const RESTART_VERIFICATION_DELAYS: [Duration; 6] = [
+    Duration::from_millis(1500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(8),
+];
 
 pub(crate) struct Request<'a> {
     pub gateway: SocketAddr,
@@ -696,20 +704,55 @@ async fn verify_after_restart(
     before: &DeviceImage,
     expected_parameters: &[u8],
 ) -> Result<()> {
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let mut session = reconnect(request)
-        .await
-        .context("Reconnect after device restart")?;
-    let result = async {
-        verify_device(&mut session, before.serial, Some(before.profile)).await?;
-        verify_tables(&mut session, expected).await?;
-        verify_individual_address(&mut session, request.target).await?;
-        verify_parameters(&mut session, before.profile, expected_parameters).await?;
-        Ok(())
+    verify_with_restart_backoff(&RESTART_VERIFICATION_DELAYS, async || {
+        let mut session = open(request)
+            .await
+            .context("Reconnect after device restart")?;
+        let result = async {
+            verify_device(&mut session, before.serial, Some(before.profile)).await?;
+            verify_tables(&mut session, expected).await?;
+            verify_individual_address(&mut session, request.target).await?;
+            verify_parameters(&mut session, before.profile, expected_parameters).await?;
+            Ok(())
+        }
+        .await;
+        let _ = session.close().await;
+        result
+    })
+    .await
+}
+
+async fn verify_with_restart_backoff(
+    delays: &[Duration],
+    mut verify: impl AsyncFnMut() -> Result<()>,
+) -> Result<()> {
+    let mut attempts = delays.iter().peekable();
+    while let Some(&delay) = attempts.next() {
+        tokio::time::sleep(delay).await;
+        match verify().await {
+            Err(error) if attempts.peek().is_some() && temporary_restart_error(&error) => {}
+            result => return result,
+        }
     }
-    .await;
-    let _ = session.close().await;
-    result
+    bail!("No post-restart verification attempt was configured")
+}
+
+fn temporary_restart_error(error: &anyhow::Error) -> bool {
+    let Some(error) = error.downcast_ref::<io::Error>() else {
+        return false;
+    };
+    match error.kind() {
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::UnexpectedEof => true,
+        // A TCP refusal can be temporary. An explicit KNX refusal such as
+        // T_NACK is a protocol result, so it remains terminal.
+        io::ErrorKind::ConnectionRefused => error.raw_os_error().is_some(),
+        _ => false,
+    }
 }
 
 async fn verify_individual_address(session: &mut System7Session, target: u16) -> Result<()> {
@@ -820,6 +863,63 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_verification_recovers_from_consecutive_transport_resets() {
+        let mut attempts = 0;
+        verify_with_restart_backoff(&[Duration::ZERO; 4], async || {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::new(io::ErrorKind::ConnectionReset, "gateway reset").into()),
+                2 => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "gateway closed").into()),
+                _ => Ok(()),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn fresh_verification_does_not_retry_a_readback_mismatch_or_protocol_refusal() {
+        for error in [
+            anyhow::anyhow!("The device parameter segment differs from the expected image"),
+            io::Error::new(io::ErrorKind::ConnectionRefused, "device returned T_NACK").into(),
+            io::Error::new(io::ErrorKind::PermissionDenied, "incorrect tunnel address").into(),
+        ] {
+            let mut attempts = 0;
+            let expected = error.to_string();
+            let mut error = Some(error);
+            let observed = verify_with_restart_backoff(&[Duration::ZERO; 3], async || {
+                attempts += 1;
+                Err(error.take().unwrap())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+            assert_eq!(observed.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_verification_preserves_the_final_error_after_the_bounded_attempts() {
+        let mut attempts = 0;
+        let error = verify_with_restart_backoff(&[Duration::ZERO; 3], async || {
+            attempts += 1;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("attempt {attempts}"),
+            ))
+            .context("Reconnect after device restart")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            format!("{error:#}"),
+            "Reconnect after device restart: attempt 3"
+        );
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Operation {

@@ -224,9 +224,9 @@ const EIGHT_FOLD_KEYS: [KeyProfile; 6] = [
         number: 3,
         parameter_base: 106,
         command: switch(20, 0x077c),
-        feedback: None,
+        feedback: Some(feedback(21, 0x079c)),
         feedback_required: false,
-        led: None,
+        led: Some(external_led(94, 0x08aa, 422)),
     },
     KeyProfile {
         number: 4,
@@ -234,7 +234,7 @@ const EIGHT_FOLD_KEYS: [KeyProfile; 6] = [
         command: switch(30, 0x0780),
         feedback: None,
         feedback_required: false,
-        led: None,
+        led: Some(external_led(95, 0x08ab, 432)),
     },
     KeyProfile {
         number: 5,
@@ -781,6 +781,8 @@ mod tests {
             bytes[offset + 20] = 2;
             i += 1;
         }
+        bytes[422] = 0x31;
+        bytes[432] = 0x31;
         bytes[442] = 0x31;
         bytes[452] = 0x31;
         bytes[462] = 0x31;
@@ -1113,7 +1115,6 @@ mod tests {
     #[test]
     fn eight_fold_second_row_adds_only_the_two_switch_commands() {
         let mut objects = retrofit_objects();
-        objects[379..387].copy_from_slice(&[0x08, 0xaa, 0xd3, 0, 0x08, 0xab, 0xd3, 0]);
         let images = prepare(
             &EIGHT_FOLD,
             &retrofit_baseline(&objects),
@@ -1177,7 +1178,7 @@ mod tests {
                 .is_err()
             );
         }
-        for asap in [21, 31, 94, 95] {
+        for asap in [22, 31, 32, 93] {
             let outside_scope = [
                 SECOND_ROW_SWITCHES[0],
                 NewLink {
@@ -1196,6 +1197,168 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn second_row_with_commands(objects: &mut [u8]) -> Baseline<'_> {
+        for asap in [20, 30] {
+            objects[5 + 4 * asap] |= CONFIG_COMMUNICATION;
+        }
+        Baseline {
+            address_table: &[
+                10, 0x12, 0x34, 1, 0, 2, 0, 2, 0x10, 2, 0x20, 2, 0x30, 3, 0, 3, 0x10, 4, 0, 4, 1,
+            ],
+            association_table: &[
+                10, 8, 20, 9, 30, 1, 40, 2, 50, 3, 51, 4, 60, 5, 61, 6, 70, 7, 71, 5, 98,
+            ],
+            ..baseline(objects)
+        }
+    }
+
+    #[test]
+    fn eight_fold_second_row_adds_left_feedback_and_two_leds_without_touching_commands() {
+        let mut objects = retrofit_objects();
+        let right_feedback = 3 + 4 * 31;
+        objects[right_feedback..right_feedback + 4].copy_from_slice(&[0x07, 0xa0, 0xd3, 0]);
+        let before = second_row_with_commands(&mut objects);
+        let links = [
+            NewLink {
+                asap: 21,
+                group_address: 0x0402,
+            },
+            NewLink {
+                asap: 94,
+                group_address: 0x0402,
+            },
+            NewLink {
+                asap: 95,
+                group_address: 0x0403,
+            },
+        ];
+        let images = prepare(&EIGHT_FOLD, &before, 0x1234, &links, &BTreeSet::new()).unwrap();
+
+        assert_eq!(images.address_count, [12]);
+        assert_eq!(
+            images.association_table,
+            [
+                13, 8, 20, 10, 21, 9, 30, 1, 40, 2, 50, 3, 51, 4, 60, 5, 61, 6, 70, 7, 71, 10, 94,
+                11, 95, 5, 98
+            ]
+        );
+        assert_eq!(
+            images
+                .flag_changes
+                .iter()
+                .map(|change| (change.asap, change.address, change.before, change.after))
+                .collect::<Vec<_>>(),
+            [
+                (21, 0x4459, 0xd3, 0xd7),
+                (94, 0x457d, 0xd3, 0xd7),
+                (95, 0x4581, 0xd3, 0xd7)
+            ]
+        );
+        let mut expected = objects;
+        for asap in [21, 94, 95] {
+            expected[5 + 4 * asap] = 0xd7;
+        }
+        assert_eq!(
+            images.group_object_table,
+            expected[..GROUP_OBJECT_ACTIVE_SIZE]
+        );
+        assert!(images.parameter_changes.is_empty());
+    }
+
+    #[test]
+    fn eight_fold_second_row_rejects_mismatched_and_already_used_status_groups() {
+        let mut objects = retrofit_objects();
+        let before = second_row_with_commands(&mut objects);
+        let left_status = NewLink {
+            asap: 21,
+            group_address: 0x0402,
+        };
+        let left_led = NewLink {
+            asap: 94,
+            group_address: 0x0403,
+        };
+        let right_led = NewLink {
+            asap: 95,
+            group_address: 0x0401,
+        };
+        for links in [&[left_led][..], &[left_status, left_led], &[right_led]] {
+            assert!(prepare(&EIGHT_FOLD, &before, 0x1234, links, &BTreeSet::new()).is_err());
+        }
+        let right_status = NewLink {
+            asap: 95,
+            group_address: 0x0403,
+        };
+        assert!(
+            prepare(
+                &EIGHT_FOLD,
+                &before,
+                0x1234,
+                &[right_status],
+                &BTreeSet::from([0x0403])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn eight_fold_second_row_reports_only_consented_external_mode_changes() {
+        let mut objects = retrofit_objects();
+        let mut parameters = PARAMETERS;
+        parameters[422..426].copy_from_slice(&[0xb4, 0x52, 0x02, 0x01]);
+        parameters[432..436].copy_from_slice(&[0x72, 0x60, 0x01, 0x00]);
+        let before = Baseline {
+            parameters: &parameters,
+            ..second_row_with_commands(&mut objects)
+        };
+        let links = [
+            NewLink {
+                asap: 21,
+                group_address: 0x0402,
+            },
+            NewLink {
+                asap: 94,
+                group_address: 0x0402,
+            },
+            NewLink {
+                asap: 95,
+                group_address: 0x0403,
+            },
+        ];
+        let read = status_led_diagnostics(&EIGHT_FOLD, &before, 0x1234).unwrap();
+        assert_eq!(read.leds[0].object.asap, 94);
+        assert_eq!(read.leds[0].mode.address, 0x4776);
+        assert_eq!(read.leds[1].object.asap, 95);
+        assert_eq!(read.leds[1].mode.address, 0x4780);
+        assert!(prepare(&EIGHT_FOLD, &before, 0x1234, &links, &BTreeSet::new()).is_err());
+        let images = super::prepare(
+            &EIGHT_FOLD,
+            &before,
+            0x1234,
+            &links,
+            &BTreeSet::new(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            images.parameter_changes,
+            [
+                ParameterChange {
+                    asap: 94,
+                    address: 0x4776,
+                    before: 0xb4,
+                    after: 0xb1
+                },
+                ParameterChange {
+                    asap: 95,
+                    address: 0x4780,
+                    before: 0x72,
+                    after: 0x71
+                },
+            ]
+        );
     }
 
     #[test]
